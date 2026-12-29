@@ -336,11 +336,11 @@ impl<'a> Application<'a> {
             for descendant in &file.descendants {
                 let mut mark_span = Span::styled(" ", Style::default());
                 if self.cut.contains(&descendant.path) {
-                    mark_span = Span::styled("●", Style::default().fg(Color::Red));
+                    mark_span = Span::styled("•", Style::default().fg(Color::Red));
                 } else if self.copied.contains(&descendant.path) {
-                    mark_span = Span::styled("●", Style::default().fg(Color::Yellow));
+                    mark_span = Span::styled("•", Style::default().fg(Color::Yellow));
                 } else if self.marked.contains(&descendant.path) {
-                    mark_span = Span::styled("●", Style::default().fg(Color::Magenta));
+                    mark_span = Span::styled("•", Style::default().fg(Color::Magenta));
                 }
                 let guide_span = Span::styled("│", ui::GUIDE);
                 let separator_span = Span::raw(" ");

@@ -141,16 +141,30 @@ impl Application<'_> {
         }
         let total = self.files.count().saturating_sub(1) as usize;
         let position = self.list_state.selected().map_or(0, |i| i + 1).min(total);
+        let selected = self
+            .list_state
+            .selected()
+            .and_then(|i| self.files.iter().nth(i + 1));
+        let mut left = Line::default();
+        if let Some(file) = selected {
+            let mut kind = field("type", file.kind());
+            if kind.width() + 2 <= width {
+                left.spans.push(Span::raw(" "));
+                left.spans.append(&mut kind.spans);
+            }
+        }
         let count = format!("{position}/{total}");
-        let mut right = if count.len() + 8 <= width {
+        let remaining = width.saturating_sub(left.width() + 2);
+        let mut right = if count.len() + 7 <= remaining {
             field("item", &count)
-        } else {
+        } else if left.spans.is_empty() || count.len() < remaining {
             Line::raw(count)
+        } else {
+            Line::default()
         };
         if right.width() < width {
             right.spans.push(Span::raw(" "));
         }
-        let mut left = Line::default();
         let mut add = |key: &'static str, text: &str| {
             if text.is_empty() {
                 return;
@@ -169,16 +183,12 @@ impl Application<'_> {
                 left.spans.append(&mut pair.spans);
             }
         };
-        if let Some(file) = self
-            .list_state
-            .selected()
-            .and_then(|i| self.files.iter().nth(i + 1))
-        {
+        if let Some(file) = selected {
             if file.metadata_extra.is_symlink() {
                 if let Ok(target) = fs::read_link(&file.path) {
                     add("target", &target.to_string_lossy());
                 }
-            } else if file.metadata.is_file() && file.metadata.nlink() > 1 {
+            } else if file.is_hardlink() {
                 add("links", &file.metadata.nlink().to_string());
                 add("inode", &file.metadata.ino().to_string());
             }

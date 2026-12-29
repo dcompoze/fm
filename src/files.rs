@@ -1,6 +1,6 @@
 use std::cell::OnceCell;
 use std::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::{fs, io};
 
@@ -120,6 +120,33 @@ pub fn file_at_index<'a>(
 }
 
 impl File {
+    pub fn is_hardlink(&self) -> bool {
+        self.metadata_extra.is_file() && self.metadata_extra.nlink() > 1
+    }
+
+    pub fn kind(&self) -> &'static str {
+        let kind = self.metadata_extra.file_type();
+        if kind.is_symlink() {
+            "symlink"
+        } else if kind.is_dir() {
+            "directory"
+        } else if self.is_hardlink() {
+            "hardlink"
+        } else if kind.is_file() {
+            "file"
+        } else if kind.is_socket() {
+            "socket"
+        } else if kind.is_fifo() {
+            "fifo"
+        } else if kind.is_char_device() {
+            "character"
+        } else if kind.is_block_device() {
+            "block"
+        } else {
+            "unknown"
+        }
+    }
+
     pub fn load(path: PathBuf) -> io::Result<Self> {
         let metadata_extra = fs::symlink_metadata(&path)?;
         let metadata = if metadata_extra.is_symlink() {

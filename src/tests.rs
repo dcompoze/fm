@@ -75,7 +75,7 @@ fn unicode_rows_preserve_scroll_offset() -> Result<()> {
 #[test]
 fn status_fits_narrow_terminals() -> Result<()> {
     with_application(|app| {
-        for width in [0, 1, 10, 80] {
+        for width in [0, 1, 10, 12, 18, 80] {
             let mut terminal = Terminal::new(TestBackend::new(width, 1))?;
             let mut render = |app: &Application<'_>| -> Result<String> {
                 let status = app.statusbar(width as usize);
@@ -95,9 +95,15 @@ fn status_fits_narrow_terminals() -> Result<()> {
             app.failure("File creation failed.", "Broken helper. Exit code 1.");
             app.clipboard_restored();
             let message = render(app)?;
-            if width == 80 {
-                assert_eq!(original, "item: 1/40");
-                assert_eq!(message, "File creation failed.");
+            match width {
+                12 => assert_eq!(original, "type: file"),
+                18 => assert_eq!(original, "type: file  1/40"),
+                80 => {
+                    assert!(original.starts_with("type: file "));
+                    assert!(original.ends_with(" item: 1/40"));
+                    assert_eq!(message, "File creation failed.");
+                }
+                _ => {}
             }
             app.notice = None;
         }

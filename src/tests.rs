@@ -7,6 +7,7 @@ use std::sync::mpsc;
 use anyhow::Result;
 use ratatui::backend::{CrosstermBackend, TestBackend};
 use ratatui::layout::Rect;
+use ratatui::style::Color;
 use ratatui::widgets::List;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 
@@ -14,6 +15,7 @@ use crate::application::Application;
 use crate::commands::Command;
 use crate::config::{Config, DEFAULT_CONFIG};
 use crate::files::File;
+use crate::ui;
 
 fn with_application(test: impl FnOnce(&mut Application<'_>) -> Result<()>) -> Result<()> {
     let mut terminal = Terminal::with_options(
@@ -27,11 +29,13 @@ fn with_application(test: impl FnOnce(&mut Application<'_>) -> Result<()>) -> Re
         path: PathBuf::from("."),
         metadata: fs::metadata(".")?,
         metadata_extra: fs::symlink_metadata(".")?,
+        count: Default::default(),
         descendants: (0..40)
             .map(|index| File {
                 path: PathBuf::from(format!("file-{index:02}-界-e\u{301}.rs")),
                 metadata: metadata.clone(),
                 metadata_extra: metadata.clone(),
+                count: Default::default(),
                 descendants: Vec::new(),
             })
             .collect(),
@@ -70,14 +74,31 @@ fn unicode_rows_preserve_scroll_offset() -> Result<()> {
 #[test]
 fn status_fits_narrow_terminals() -> Result<()> {
     with_application(|app| {
-        *app.status
-            .git_status
-            .lock()
-            .map_err(|error| anyhow::anyhow!(error.to_string()))? = "main".repeat(20);
         for width in [0, 1, 10, 80] {
             let mut terminal = Terminal::new(TestBackend::new(width, 1))?;
-            let status = app.statusbar(width as usize, false, String::new())?;
-            terminal.draw(|frame| frame.render_widget(status, frame.area()))?;
+            let mut render = |app: &Application<'_>| -> Result<String> {
+                let status = app.statusbar(width as usize);
+                terminal.draw(|frame| frame.render_widget(status, frame.area()))?;
+                let buffer = terminal.backend().buffer();
+                assert!(buffer.content.iter().all(|cell| cell.bg == Color::Reset));
+                Ok(buffer
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .trim()
+                    .to_owned())
+            };
+            let original = render(app)?;
+            app.clipboard_disconnected();
+            app.failure("File creation failed.", "Broken helper. Exit code 1.");
+            app.clipboard_restored();
+            let message = render(app)?;
+            if width == 80 {
+                assert_eq!(original, "item: 1/40");
+                assert_eq!(message, "File creation failed.");
+            }
+            app.notice = None;
         }
         Ok(())
     })
@@ -93,17 +114,49 @@ fn command_actions_share_prompts() -> Result<()> {
             Command::Shell,
         ] {
             app.run_command(command, "")?;
-            assert!(app.command_bar.command_entry_mode);
-            assert_eq!(app.command_bar.input_text, format!("{} ", command.name()));
-            let input = app.command_bar.input_text.clone();
-            let (resolved, argument) = app.command_bar.suggestions.resolve(&input).unwrap();
+            assert!(app.commands.visible);
+            assert_eq!(app.commands.input, format!("{} ", command.name()));
+            let input = app.commands.input.clone();
+            let (resolved, argument) = app.commands.suggestions.resolve(&input).unwrap();
             assert_eq!(resolved, command);
             app.run_command(resolved, argument)?;
-            assert_eq!(app.command_bar.input_text, input);
+            assert_eq!(app.commands.input, input);
         }
         app.run_command(Command::Search, "file-12")?;
         assert_eq!(app.list_state.selected(), Some(12));
-        assert!(!app.command_bar.command_entry_mode);
+        assert!(!app.commands.visible);
         Ok(())
     })
+}
+
+#[test]
+fn breadcrumbs_preserve_the_active_directory() -> Result<()> {
+    let path = PathBuf::from("/home/admin/Documents");
+    for (width, title) in [
+        (80, " home · admin · Documents "),
+        (14, " Documents "),
+        (10, " …ments "),
+    ] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 6))?;
+        let areas = ui::layout(terminal.get_frame().area());
+        let header = ui::breadcrumbs(&path, areas.body);
+        assert_eq!(header.line.to_string(), title);
+        assert_eq!(areas.tree, Rect::new(2, 1, width - 4, 3));
+        assert_eq!(areas.status, Rect::new(0, 5, width, 1));
+        terminal.draw(|frame| frame.render_widget(ui::window().title(header.line), areas.body))?;
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 0)].symbol(), "┌");
+        assert_eq!(buffer[(width - 1, 4)].symbol(), "┘");
+        let (columns, dir) = header.targets.last().unwrap();
+        assert_eq!(*dir, path);
+        let active = &buffer[(columns.start as u16, 0)];
+        assert_eq!(active.fg, Color::Blue);
+        assert_eq!(active.bg, Color::Reset);
+        if width == 80 {
+            assert_eq!(header.targets[1], (9..14, path.parent().unwrap()));
+            assert_eq!(buffer[(9, 0)].symbol(), "a");
+            assert_eq!(buffer[(9, 0)].fg, Color::Reset);
+        }
+    }
+    Ok(())
 }

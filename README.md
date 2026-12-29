@@ -46,13 +46,19 @@ The file manager can be configured using a configuration file typically located 
 
 A sample configuration file can be found in `desktop/config.toml` in this repository.
 
+## Navigation
+
+Click a breadcrumb in the top border to change the tree root. The current directory is blue.
+
+The status bar shows Git information and the current position. Symlinks show their target. Hard-linked files show the link count and inode. Errors and warnings replace the status bar for 5 seconds.
+
 ## Keybindings
 
 **Note:** Keybindings can be changed in the configuration file.
 
 | Key | Description |
 |:--|:--|
-| `:` | Enter command prompt |
+| `:` | Open Commands |
 | `x` | Expand or collapse directory |
 | `left`| Collapse directory |
 | `right` | Expand directory |
@@ -88,7 +94,7 @@ A sample configuration file can be found in `desktop/config.toml` in this reposi
 
 ## Commands
 
-Tab and Shift-Tab select commands. Arrow keys move through the grid. Enter runs the selected command.
+Type to filter commands. Use Tab, Shift-Tab, the arrow keys, or the mouse wheel to select a command. Press Enter or click a command to run it. Ctrl+U clears the input. Esc closes the popup.
 
 | Command | Description |
 |:--|:--|

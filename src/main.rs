@@ -1,45 +1,31 @@
 #![allow(unused)]
-use core::time;
-use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
 use std::fs::OpenOptions;
-use std::io::{BufReader, Cursor, Read, Stdout, Write};
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{ExitCode, Stdio};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{mpsc, Arc, Mutex};
+use std::io::{Cursor, Write};
+use std::path::PathBuf;
+use std::sync::mpsc;
 use std::thread::sleep;
 use std::time::Duration;
-use std::{env, fs, io, os, path, process, thread, vec};
+use std::{env, fs, io};
 
-use anyhow::{anyhow, Error, Result};
+use anyhow::{anyhow, Result};
 use application::Application;
-use clap::{arg, Arg, ArgAction, Command};
+use clap::{Arg, ArgAction, Command};
 use commands::Command as InputCommand;
 use config::Config;
-use crossterm::cursor::{position, Hide};
-use crossterm::event::MouseButton::{Left, Middle, Right};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, ModifierKeyCode, MouseEvent, MouseEventKind,
+    EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
-use crossterm::style::{self, ResetColor, Stylize};
-use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
-    LeaveAlternateScreen, ScrollDown, ScrollUp,
-};
-use crossterm::tty::IsTty;
-use crossterm::{cursor, execute, queue, terminal, ExecutableCommand, QueueableCommand};
+use crossterm::terminal::{enable_raw_mode, Clear, ClearType, EnterAlternateScreen};
+use crossterm::{cursor, execute};
 use files::File;
 use fm::clipboard::get_socket_path;
 pub(crate) use fm::proto;
 use futures::StreamExt;
-use log::{error, info, warn};
+use log::{error, warn};
 use prost::Message;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+use status::Repository;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream as TokioUnixStream;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -51,11 +37,11 @@ mod config;
 pub(crate) mod error;
 pub(crate) mod files;
 mod help;
+mod status;
+mod ui;
 
 #[cfg(test)]
 mod tests;
-
-type CrossTerminal = Terminal<CrosstermBackend<io::Stdout>>;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -135,9 +121,7 @@ async fn main() -> Result<()> {
     // Set up the file logger.
     let log_file = Box::new(
         OpenOptions::new()
-            .write(true)
-            .read(true)
-            .truncate(false)
+            .append(true)
             .create(true)
             .open(fm_log_file)?,
     );
@@ -150,20 +134,6 @@ async fn main() -> Result<()> {
     if let Some(dir) = cmd.get_one::<String>("dir") {
         env::set_current_dir(dir)?;
     }
-
-    // Get stdin and stdout handles and construct a Terminal object.
-    let mut backend = CrosstermBackend::new(io::stdout());
-    enable_raw_mode()?;
-    sleep(Duration::from_millis(50)); // Fixes bad size on terminal open.
-    execute!(
-        backend,
-        Clear(ClearType::All),
-        cursor::MoveTo(0, 0),
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        cursor::Hide
-    )?;
-    let mut terminal = Terminal::new(backend)?;
 
     // Get current location and load the configuration.
     let current_dir = env::current_dir()?;
@@ -179,7 +149,22 @@ async fn main() -> Result<()> {
     // Construct directory tree from current location.
     let root = Application::read_dir(current_dir, configuration.show_hidden)?;
 
-    let (sender, receiver): (Sender<()>, Receiver<()>) = mpsc::channel();
+    let mut backend = CrosstermBackend::new(io::stdout());
+    enable_raw_mode()?;
+    sleep(Duration::from_millis(50)); // Fixes bad size on terminal open.
+    execute!(
+        backend,
+        Clear(ClearType::All),
+        cursor::MoveTo(0, 0),
+        EnterAlternateScreen,
+        cursor::Hide
+    )?;
+    if configuration.mouse {
+        execute!(backend, EnableMouseCapture)?;
+    }
+    let mut terminal = Terminal::new(backend)?;
+
+    let (sender, receiver) = mpsc::channel();
     let mut app = Application::new(&mut terminal, configuration, root, sender);
     app.set_title()?;
     if let Err(error) = app.synchronize() {
@@ -195,54 +180,27 @@ async fn main() -> Result<()> {
     ));
     let mut event_reader = EventStream::new();
 
-    let git_status = Arc::clone(&app.status.git_status);
-    let commit_count = Arc::clone(&app.status.commit_count);
-    let code_lines = Arc::clone(&app.status.code_lines);
-    let git_modules = Arc::clone(&app.status.git_modules);
-
-    // Status information background task.
-    task::spawn_blocking(move || loop {
-        if let Ok(()) = receiver.recv() {
-            let output = Application::status_git_status_call();
-            if let Ok(mut git_status) = git_status.lock() {
-                *git_status = output.clone();
-            }
-            if !output.is_empty() {
-                let output = Application::status_commit_count_call();
-                if let Ok(mut commit_count) = commit_count.lock() {
-                    *commit_count = output;
-                }
-                let output = Application::status_code_lines_call();
-                if let Ok(mut code_lines) = code_lines.lock() {
-                    *code_lines = output;
-                }
-                let modules = Application::git_modules_call();
-                if let Ok(mut git_modules) = git_modules.lock() {
-                    *git_modules = modules;
-                }
-            } else {
-                if let Ok(mut commit_count) = commit_count.lock() {
-                    *commit_count = String::default();
-                }
-                if let Ok(mut code_lines) = code_lines.lock() {
-                    *code_lines = String::default();
-                }
-                if let Ok(mut git_modules) = git_modules.lock() {
-                    *git_modules = HashSet::new();
-                }
+    let (updates, mut results) = tokio_mpsc::channel(1);
+    task::spawn_blocking(move || {
+        while let Ok(root) = receiver.recv() {
+            let root = receiver.try_iter().last().unwrap_or(root);
+            let repo = Repository::load(&root);
+            if updates.blocking_send((root, repo)).is_err() {
+                break;
             }
         }
     });
-
-    app.updater.send(())?;
-
-    // Process all input and window events.
+    app.update_status();
+    let mut goto = false;
     loop {
         app.reconnect_clipboard_if_due();
+        let wait = app
+            .notice_wait()
+            .into_iter()
+            .chain(app.clipboard_reconnect_wait())
+            .min();
         app.draw()?;
 
-        let reconnect_wait = app.clipboard_reconnect_wait();
-        let wait = reconnect_wait.unwrap_or(Duration::from_secs(24 * 60 * 60));
         let event = tokio::select! {
             event = event_reader.next() => {
                 match event {
@@ -260,128 +218,50 @@ async fn main() -> Result<()> {
                 }
                 continue;
             }
-            _ = tokio::time::sleep(wait), if reconnect_wait.is_some() => {
+            Some((root, repo)) = results.recv() => {
+                if app.files.path == root { app.status = repo; }
+                continue;
+            }
+            _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {
                 continue;
             }
         };
 
+        if goto {
+            if let Event::Key(key) = event {
+                if key.kind != KeyEventKind::Release {
+                    goto = false;
+                    match key.code {
+                        KeyCode::Char('g') => app.top(),
+                        KeyCode::Char('e') => app.bottom(),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+        }
         if app.help.visible {
             app.help.handle_event(event);
-        } else if app.command_bar.command_entry_mode {
-            if let Event::Key(key) = event {
-                if key.kind == KeyEventKind::Release {
-                    continue;
-                }
-                let width = app.terminal.get_frame().area().width;
-                if app
-                    .command_bar
-                    .suggestions
-                    .navigate(&app.command_bar.input_text, key, width)
-                {
-                    continue;
-                }
-                match key.code {
-                    KeyCode::Esc => app.command_bar.close(),
-                    KeyCode::Backspace => {
-                        if app.command_bar.input_text.pop().is_none() {
-                            app.command_bar.close();
-                        }
-                    }
-                    KeyCode::Enter => {
-                        let input = app.command_bar.input_text.clone();
-                        let resolved = app.command_bar.suggestions.resolve(&input);
-                        if let Some((command, argument)) = resolved {
-                            app.run_command(command, argument)?;
-                        } else {
-                            app.command_bar.close();
-                        }
-                    }
-                    KeyCode::Char(c) => app.command_bar.input_text.push(c),
-                    _ => {}
-                }
-            }
+        } else if app.commands.visible {
+            app.command_event(event)?;
         } else {
             match event {
-                Event::Resize(_, _) => {}
-                Event::FocusGained => {}
-                Event::FocusLost => {}
-                Event::Paste(content) => {}
-                Event::Mouse(MouseEvent {
-                    kind,
-                    column,
-                    row,
-                    modifiers,
-                }) => match kind {
-                    MouseEventKind::Down(Left) => {
-                        let height = app.terminal.get_frame().area().height;
-                        let file_count = app.files.count();
-                        if row > 0 && (row as u32) < file_count && row < height {
-                            let offset = app.list_state.offset();
-                            let clicked = (row - 1) as usize + offset;
-                            app.list_state.select(Some(clicked));
-                        }
-                    }
-                    MouseEventKind::Up(Left) => {}
-                    MouseEventKind::Down(Right) => {
-                        let height = app.terminal.get_frame().area().height;
-                        let file_count = app.files.count();
-                        if row > 0 && (row as u32) < file_count && row < height && file_count > 1 {
-                            let offset = app.list_state.offset();
-                            let clicked = (row - 1) as usize + offset;
-                            app.list_state.select(Some(clicked));
-                            if let Some(selected) = app.selected() {
-                                if selected.metadata.is_dir() {
-                                    if app.expanded.contains(&selected.path) {
-                                        app.collapse()
-                                    } else {
-                                        app.expand();
-                                    }
-                                } else {
-                                    app.open();
-                                }
-                            }
-                        }
-                    }
-                    MouseEventKind::Up(Right) => {}
-                    MouseEventKind::Down(Middle) => {
-                        let height = app.terminal.get_frame().area().height;
-                        let file_count = app.files.count();
-                        if row == 0 {
-                            app.previous_root()?;
-                        } else if (row as u32) < file_count && row < height {
-                            let offset = app.list_state.offset();
-                            let clicked = (row - 1) as usize + offset;
-                            app.list_state.select(Some(clicked));
-                            app.change_root().expect("change root failed");
-                        }
-                    }
-                    MouseEventKind::Up(Middle) => {}
-                    MouseEventKind::Drag(button) => {}
-                    MouseEventKind::Moved => {}
-                    MouseEventKind::ScrollDown => {
-                        app.down();
-                    }
-                    MouseEventKind::ScrollUp => {
-                        app.up();
-                    }
-                    MouseEventKind::ScrollLeft => {}
-                    MouseEventKind::ScrollRight => {}
-                },
+                Event::Mouse(mouse) if app.configuration.mouse => app.mouse(mouse),
                 Event::Key(key) if key.kind == KeyEventKind::Release => {}
                 Event::Key(KeyEvent {
                     code, modifiers, ..
                 }) => match (code, modifiers) {
                     (KeyCode::Char(':'), KeyModifiers::NONE) => {
-                        app.command_bar.open(String::new());
+                        app.commands.open(String::new());
                     }
                     (KeyCode::Esc, KeyModifiers::NONE) => {
                         app.clear();
                     }
                     (KeyCode::Char(';'), KeyModifiers::NONE) => {
-                        app.change_root()?;
+                        app.change_root();
                     }
                     (KeyCode::Char('j'), KeyModifiers::NONE) => {
-                        app.previous_root()?;
+                        app.previous_root();
                     }
                     (KeyCode::Char('q'), KeyModifiers::NONE) => {
                         app.run_command(InputCommand::Quit, "")?;
@@ -475,7 +355,9 @@ async fn main() -> Result<()> {
                         app.help.open();
                     }
                     (KeyCode::Char('f'), KeyModifiers::NONE) => {
-                        app.search_all()?;
+                        if let Err(error) = app.search_all() {
+                            app.failure("The search failed.", error);
+                        }
                     }
                     (KeyCode::Char('D'), KeyModifiers::SHIFT) => {
                         app.drag_and_drop();
@@ -510,38 +392,7 @@ async fn main() -> Result<()> {
                     (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
                         app.paste(true);
                     }
-                    (KeyCode::Char('g'), KeyModifiers::NONE) => {
-                        let next_event = tokio::select! {
-                            event = event_reader.next() => event.transpose()?,
-                            notification = clipboard_notifications.recv() => {
-                                if notification.is_none() {
-                                    return Err(anyhow!("clipboard notification channel closed"));
-                                }
-                                if let Err(error) = app.synchronize() {
-                                    error!(
-                                        "Could not synchronize clipboard after server notification: {}",
-                                        error
-                                    );
-                                }
-                                None
-                            }
-                        };
-                        match next_event {
-                            Some(Event::Key(KeyEvent {
-                                code: KeyCode::Char('g'),
-                                ..
-                            })) => {
-                                app.top();
-                            }
-                            Some(Event::Key(KeyEvent {
-                                code: KeyCode::Char('e'),
-                                ..
-                            })) => {
-                                app.bottom();
-                            }
-                            _ => {}
-                        }
-                    }
+                    (KeyCode::Char('g'), KeyModifiers::NONE) => goto = true,
                     _ => {
                         dbgf!(format!("Unknown event: {:?} {:?}", code, modifiers));
                     }
@@ -567,6 +418,10 @@ async fn clipboard_notification_listener(sender: tokio_mpsc::Sender<()>, client_
                     consume_clipboard_notifications(&mut stream, &sender, &client_id).await
                 {
                     warn!("Clipboard notification subscription ended: {}", error);
+                    if sender.is_closed() {
+                        return;
+                    }
+                    let _ = sender.try_send(());
                 }
             }
             Err(error) => {

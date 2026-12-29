@@ -1,49 +1,43 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::fmt::Display;
 use std::fs::OpenOptions;
-use std::io::{BufReader, Cursor, ErrorKind, Read, Stdout, Write};
+use std::io::{Cursor, ErrorKind, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{mpsc, Arc, Mutex};
+use std::process::Stdio;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
-use std::{env, fs, io, path, process, vec};
+use std::{env, fs, io, process};
 
 use anyhow::{anyhow, Error, Result};
 use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
-use crossterm::cursor::{position, Hide};
 use crossterm::event::MouseButton::{Left, Middle, Right};
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
-use crossterm::style::{self, ResetColor, Stylize};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture, MouseEvent, MouseEventKind};
+use crossterm::style::ResetColor;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use crossterm::{cursor, execute, ExecutableCommand};
+use crossterm::{cursor, execute};
 use fm::clipboard::{
     get_socket_path, ClipboardItem as TimedClipboardItem, ClipboardOperation, ClipboardState,
     HybridClock, HybridTimestamp,
 };
 use fs4::FileExt;
-use log::{error, info, warn};
+use log::{error, info};
 use prost::Message;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{List, ListItem, ListState};
 use ratatui::Terminal;
 use unicode_width::UnicodeWidthStr;
 
-use crate::commands::{Command, Suggestions};
+use crate::commands::{Command, Commands};
 use crate::help::Help;
-use crate::{dbgf, files, proto, Config, File};
-
-/// Get the user's home directory prefix for display purposes.
-fn get_home_prefix() -> String {
-    dirs::home_dir()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "/home/".to_string())
-}
+use crate::status::{Level, Notice, Repository};
+use crate::{proto, ui, Config, File};
 
 /// Get the fm data directory.
 fn get_fm_data_dir() -> PathBuf {
@@ -135,23 +129,13 @@ impl FileType {
 /// Run an external command and wait for it to complete.
 /// Returns Ok(()) on success, or an error with details on failure.
 fn run_command(command: &str, args: &[&OsStr]) -> Result<()> {
-    let mut child = process::Command::new(command)
+    let status = process::Command::new(command)
         .args(args)
-        .spawn()
-        .map_err(|e| anyhow!("Failed to execute '{}': {}", command, e))?;
-
-    let status = child
-        .wait()
-        .map_err(|e| anyhow!("Failed to wait for '{}': {}", command, e))?;
-
+        .status()
+        .map_err(|error| anyhow!("{command}: {error}"))?;
     if !status.success() {
-        return Err(anyhow!(
-            "Command '{}' failed with exit code {:?}",
-            command,
-            status.code()
-        ));
+        return Err(anyhow!("{command}: {status}"));
     }
-
     Ok(())
 }
 
@@ -221,47 +205,17 @@ pub struct Application<'a> {
     pub cut: HashSet<PathBuf>,
     pub marked: HashSet<PathBuf>,
     pub expanded: HashSet<PathBuf>,
-    pub files_previous: PathBuf,
     pub list_state: ListState,
     pub configuration: Config,
-    pub command_bar: CommandBar,
+    pub commands: Commands,
     pub help: Help,
-    pub status: Status,
-    pub updater: Sender<()>,
+    pub status: Repository,
+    pub notice: Option<Notice>,
+    pub updater: Sender<PathBuf>,
     clipboard: ClipboardState,
     pending_clipboard: ClipboardState,
     clipboard_clock: HybridClock,
     clipboard_connection: ClipboardConnection,
-}
-
-pub struct Status {
-    pub git_status: Arc<Mutex<String>>,
-    pub commit_count: Arc<Mutex<String>>,
-    pub code_lines: Arc<Mutex<String>>,
-    pub git_modules: Arc<Mutex<HashSet<PathBuf>>>,
-}
-
-pub struct CommandBar {
-    pub command_entry_mode: bool,
-    pub prompt_text: String,
-    pub input_text: String,
-    pub suggestions: Suggestions,
-}
-
-impl CommandBar {
-    pub fn open(&mut self, input: String) {
-        self.command_entry_mode = true;
-        self.prompt_text = ":".into();
-        self.input_text = input;
-        self.suggestions.reset();
-    }
-
-    pub fn close(&mut self) {
-        self.command_entry_mode = false;
-        self.prompt_text = ":".into();
-        self.input_text.clear();
-        self.suggestions.reset();
-    }
 }
 
 impl<'a> Application<'a> {
@@ -269,10 +223,10 @@ impl<'a> Application<'a> {
         terminal: &'a mut CrossTerminal,
         config: Config,
         root: File,
-        sender: Sender<()>,
+        sender: Sender<PathBuf>,
     ) -> Self {
         let mut state = ListState::default();
-        state.select(Some(0));
+        state.select((!root.descendants.is_empty()).then_some(0));
         Application {
             terminal,
             files: root,
@@ -280,22 +234,12 @@ impl<'a> Application<'a> {
             cut: HashSet::new(),
             marked: HashSet::new(),
             expanded: HashSet::new(),
-            files_previous: PathBuf::new(),
             list_state: state,
             configuration: config,
-            command_bar: CommandBar {
-                command_entry_mode: false,
-                prompt_text: ":".into(),
-                input_text: String::default(),
-                suggestions: Suggestions::default(),
-            },
+            commands: Commands::default(),
             help: Help::default(),
-            status: Status {
-                git_status: Arc::new(Mutex::new(String::default())),
-                commit_count: Arc::new(Mutex::new(String::default())),
-                code_lines: Arc::new(Mutex::new(String::default())),
-                git_modules: Arc::new(Mutex::new(HashSet::new())),
-            },
+            status: Repository::default(),
+            notice: None,
             updater: sender,
             clipboard: ClipboardState::default(),
             pending_clipboard: ClipboardState::default(),
@@ -306,10 +250,10 @@ impl<'a> Application<'a> {
 
     pub fn run_command(&mut self, command: Command, argument: &str) -> Result<()> {
         if command.takes_argument() && argument.is_empty() {
-            self.command_bar.open(format!("{} ", command.name()));
+            self.commands.open(format!("{} ", command.name()));
             return Ok(());
         }
-        self.command_bar.close();
+        self.commands.close();
         match command {
             Command::Copy => self.cmd_cp(),
             Command::Move => self.cmd_mv(),
@@ -324,78 +268,47 @@ impl<'a> Application<'a> {
     }
 
     pub fn set_title(&mut self) -> Result<(), Error> {
+        let title = self
+            .files
+            .path
+            .file_name()
+            .unwrap_or(OsStr::new("/"))
+            .to_string_lossy();
         write!(
             self.terminal.backend_mut(),
             "\x1B]0;{}\x07",
-            self.files
-                .path
-                .file_name()
-                .unwrap_or(OsStr::new("/"))
-                .to_string_lossy()
+            ui::clean(&title)
         )?;
         Ok(())
     }
 
-    pub fn git_modules_call() -> HashSet<PathBuf> {
-        if let Ok(output) = process::Command::new("fm-git-modules").output() {
-            let output = String::from_utf8_lossy(&output.stdout).to_string();
-            output.lines().map(PathBuf::from).collect()
-        } else {
-            HashSet::new()
-        }
-    }
-
     pub fn draw(&mut self) -> Result<(), Error> {
         self.terminal.autoresize()?;
-        let size = self.terminal.get_frame().area();
-        let mut git_modules = HashSet::new();
-        if let Ok(modules) = self.status.git_modules.lock() {
-            git_modules = modules.clone();
-        }
-        let frame_width = size.width as usize;
-        let files: Vec<ListItem> =
-            self.item_list(0, frame_width, &git_modules, &self.configuration)?;
-        let pathbar = self.pathbar()?;
-        let statusbar = self.statusbar(
-            size.width as usize,
-            self.command_bar.command_entry_mode,
-            self.command_bar.input_text.clone(),
+        let areas = ui::layout(self.terminal.get_frame().area());
+        let files = self.item_list(
+            0,
+            usize::from(areas.tree.width),
+            &self.status.modules,
+            &self.configuration,
         )?;
-
+        let title = ui::breadcrumbs(&self.files.path, areas.body).line;
+        let status = self.statusbar(usize::from(areas.status.width));
         self.terminal.draw(|frame| {
-            let filelist = List::new(files)
-                .style(Style::default().fg(Color::White))
-                .highlight_style(Style::default().bg(Color::Rgb(39, 42, 45)))
-                .highlight_symbol("");
-
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints(
-                    [
-                        Constraint::Length(1),
-                        Constraint::Length(size.height.saturating_sub(2)),
-                        Constraint::Length(1),
-                    ]
-                    .as_ref(),
-                )
-                .split(size);
-
-            frame.render_widget(pathbar, chunks[0]);
-            frame.render_stateful_widget(filelist, chunks[1], &mut self.list_state);
-            frame.render_widget(statusbar, chunks[2]);
-            if self.command_bar.command_entry_mode {
-                self.command_bar
-                    .suggestions
-                    .render(frame, &self.command_bar.input_text, chunks[1]);
+            frame.render_widget(ui::window().title(title), areas.body);
+            frame.render_widget(status, areas.status);
+            if files.is_empty() {
+                ui::placeholder(frame, areas.tree, "Empty directory");
+            } else {
+                let list = List::new(files)
+                    .style(ui::BASE)
+                    .highlight_style(ui::HIGHLIGHT);
+                frame.render_stateful_widget(list, areas.tree, &mut self.list_state);
             }
-            if self.command_bar.command_entry_mode && size.width > 0 && size.height > 0 {
-                let cursor_x = (self.command_bar.prompt_text.width()
-                    + self.command_bar.input_text.width())
-                .min(size.width.saturating_sub(1) as usize) as u16;
-                frame.set_cursor_position((cursor_x, size.height - 1));
+            if self.commands.visible {
+                self.commands.render(frame, areas.modal);
             }
             if self.help.visible {
-                self.help.render(frame);
+                self.help.render(frame, areas.modal);
             }
         })?;
         Ok(())
@@ -431,7 +344,7 @@ impl<'a> Application<'a> {
                 } else if self.marked.contains(&descendant.path) {
                     mark_span = Span::styled("●", Style::default().fg(Color::Magenta));
                 }
-                let guide_span = Span::styled("│", Style::default().fg(Color::Rgb(53, 57, 62)));
+                let guide_span = Span::styled("│", ui::GUIDE);
                 let separator_span = Span::raw(" ");
                 let mut indent_span = Line::from(vec![]);
                 //let mut indent_span = Line::from(vec![guide_span.clone(), mark_span.clone(),
@@ -458,7 +371,7 @@ impl<'a> Application<'a> {
                 let color = file_type.color();
                 let icon = file_type.icon(config);
 
-                let item_text = format!("{}  {}", icon, item_name);
+                let item_text = format!("{}  {}", icon, ui::clean(&item_name));
                 let item_pad_width = frame_width.saturating_sub(
                     item_text.width()
                         + indent_span.width()
@@ -495,208 +408,6 @@ impl<'a> Application<'a> {
         Ok(items)
     }
 
-    pub fn statusbar(
-        &mut self,
-        width: usize,
-        commandbar: bool,
-        input: String,
-    ) -> Result<Paragraph<'a>, Error> {
-        let statusbar = if commandbar {
-            Paragraph::new(vec![Line::from(vec![
-                Span::styled(self.command_bar.prompt_text.clone(), Style::default()),
-                Span::styled(input, Style::default()),
-            ])])
-            .block(Block::default().borders(Borders::NONE))
-            .style(Style::default().fg(Color::White).bg(Color::Rgb(39, 42, 45)))
-            .alignment(Alignment::Left)
-            .wrap(Wrap { trim: true })
-        } else {
-            let mut git_status_span = Line::from("");
-            let mut module_count_span = Line::from("");
-            //let mut commit_count_span = Line::from("");
-            let mut code_lines_span = Line::from("");
-            if let Ok(output) = self.status.git_status.lock() {
-                git_status_span = Application::status_git_status_span(output.clone());
-            }
-            //if let Ok(output) = self.commit_count.lock() {
-            //    commit_count_span = Application::status_commit_count_span(output.clone());
-            //}
-            if let Ok(output) = self.status.code_lines.lock() {
-                code_lines_span = Application::status_code_lines_span(output.clone());
-            }
-            if git_status_span.width() != 0 {
-                let mut module_count = 0;
-                if let Ok(modules) = self.status.git_modules.lock() {
-                    module_count = modules.iter().count();
-                }
-                module_count_span = Line::from(vec![
-                    Span::styled(
-                        format!("{}  ", self.configuration.style.directory.icon),
-                        Style::default().fg(Color::Cyan),
-                    ),
-                    Span::styled(
-                        format!("{}  ", module_count),
-                        Style::default().fg(Color::Cyan),
-                    ),
-                ]);
-            }
-            let link_target_span = self.status_link_target();
-            let pad_width = width.saturating_sub(
-                git_status_span.width()
-                    + module_count_span.width()
-                    //+ commit_count_span.width()
-                    + code_lines_span.width()
-                    + link_target_span.width(),
-            );
-            let mut status_span = Line::from(vec![]);
-            status_span.spans.extend(git_status_span.spans);
-            status_span.spans.extend(module_count_span.spans);
-            //status_span.spans.extend(commit_count_span.spans);
-            status_span.spans.extend(code_lines_span.spans);
-            status_span.spans.extend(vec![
-                link_target_span,
-                Span::styled(
-                    format!("{:>pad_width$}", self.status_position().content),
-                    Style::default(),
-                ),
-            ]);
-            Paragraph::new(status_span)
-                .block(Block::default().borders(Borders::NONE))
-                .style(Style::default().fg(Color::White).bg(Color::Rgb(39, 42, 45)))
-                .alignment(Alignment::Left)
-                .wrap(Wrap { trim: false })
-        };
-        Ok(statusbar)
-    }
-
-    pub fn status_position(&self) -> Span<'a> {
-        let total_count = self.files.count().saturating_sub(1);
-        let icon = "  ";
-        if let Some(selected) = self.list_state.selected() {
-            let current_location = selected + 1;
-            Span::styled(
-                format!("{}{}/{}", icon, current_location, total_count),
-                Style::default(),
-            )
-        } else {
-            Span::styled(format!("{}{}/{}", icon, 0, total_count), Style::default())
-        }
-    }
-
-    pub fn status_link_target(&self) -> Span<'a> {
-        let icon = "  ";
-        if let Some(selected) = self.selected() {
-            if selected.metadata_extra.is_symlink() {
-                let target = match fs::read_link(&selected.path) {
-                    Ok(t) => t,
-                    Err(_) => return Span::styled("", Style::default()),
-                };
-                return Span::styled(
-                    format!("{}{}  ", icon, target.to_string_lossy()),
-                    Style::default(),
-                );
-            }
-        }
-        Span::styled("", Style::default())
-    }
-
-    pub fn status_code_lines_call() -> String {
-        if let Ok(output) = process::Command::new("fm-code-lines").output() {
-            String::from_utf8_lossy(&output.stdout).to_string()
-        } else {
-            String::default()
-        }
-    }
-
-    pub fn status_code_lines_span(output: String) -> Line<'a> {
-        if output.is_empty() {
-            Line::from("")
-        } else {
-            Line::from(vec![Span::styled(
-                format!("  {}  ", output),
-                Style::default(),
-            )])
-        }
-    }
-
-    pub fn status_commit_count_call() -> String {
-        if let Ok(output) = process::Command::new("fm-commit-count").output() {
-            String::from_utf8_lossy(&output.stdout).to_string()
-        } else {
-            String::default()
-        }
-    }
-
-    pub fn status_commit_count_span(output: String) -> Line<'a> {
-        if output.is_empty() {
-            Line::from("")
-        } else {
-            Line::from(vec![Span::styled(
-                format!("  {}  ", output),
-                Style::default(),
-            )])
-        }
-    }
-
-    pub fn status_git_status_call() -> String {
-        if let Ok(output) = process::Command::new("fm-git-status").output() {
-            String::from_utf8_lossy(&output.stdout).to_string()
-        } else {
-            String::default()
-        }
-    }
-
-    pub fn status_git_status_span(output: String) -> Line<'a> {
-        let status_lines: Vec<String> = output.lines().map(|s| s.to_owned()).collect();
-        if status_lines.len() == 5 {
-            Line::from(vec![
-                Span::styled("  ", Style::default().fg(Color::Green)),
-                Span::styled(
-                    format!("{} ", status_lines[0].clone()),
-                    Style::default().fg(Color::Green),
-                ),
-                Span::styled(
-                    status_lines[1].clone() + " ",
-                    Style::default().fg(Color::Magenta),
-                ),
-                Span::styled(
-                    status_lines[2].clone() + " ",
-                    Style::default().fg(Color::Green),
-                ),
-                Span::styled(
-                    status_lines[3].clone() + " ",
-                    Style::default().fg(Color::Yellow),
-                ),
-                Span::styled(
-                    status_lines[4].clone() + "  ",
-                    Style::default().fg(Color::Red),
-                ),
-            ])
-        } else if status_lines.len() == 2 {
-            Line::from(vec![
-                Span::styled("  ", Style::default().fg(Color::Green)),
-                Span::styled(
-                    format!("{} ", status_lines[0].clone()),
-                    Style::default().fg(Color::Green),
-                ),
-                Span::styled(
-                    status_lines[1].clone() + "  ",
-                    Style::default().fg(Color::Yellow),
-                ),
-            ])
-        } else if status_lines.len() == 1 {
-            Line::from(vec![
-                Span::styled("  ", Style::default().fg(Color::Green)),
-                Span::styled(
-                    format!("{}  ", status_lines[0].clone()),
-                    Style::default().fg(Color::Green),
-                ),
-            ])
-        } else {
-            Line::from("")
-        }
-    }
-
     pub fn selected(&self) -> Option<File> {
         let selected = self.list_state.selected()?;
         // Use iter() to avoid cloning the entire tree, only clone the selected file
@@ -713,22 +424,52 @@ impl<'a> Application<'a> {
         marked
     }
 
-    pub fn pathbar(&self) -> Result<Paragraph<'a>, Error> {
-        let path = env::current_dir()?;
-        let path = path
-            .to_string_lossy()
-            .replacen(&format!("{}/", get_home_prefix()), "/", 1)
-            .replacen('/', "  ", 1)
-            .replace('/', "    ");
-        let pathbar = Paragraph::new(vec![Line::from(vec![
-            Span::styled(path, Style::default().fg(Color::White)),
-            //Span::styled("  sample    ghi    qux", Style::default()),
-        ])])
-        .block(Block::default().borders(Borders::NONE))
-        .style(Style::default().fg(Color::White).bg(Color::Rgb(39, 42, 45)))
-        .alignment(Alignment::Left)
-        .wrap(Wrap { trim: true });
-        Ok(pathbar)
+    pub fn mouse(&mut self, mouse: MouseEvent) {
+        let areas = ui::layout(self.terminal.get_frame().area());
+        let body = areas.body;
+        if mouse.row == body.y
+            && body.height > 0
+            && mouse.column > body.x
+            && mouse.column < body.right().saturating_sub(1)
+        {
+            match mouse.kind {
+                MouseEventKind::Down(Left) => {
+                    let header = ui::breadcrumbs(&self.files.path, body);
+                    if let Some((_, path)) = header
+                        .targets
+                        .into_iter()
+                        .find(|(range, _)| range.contains(&usize::from(mouse.column)))
+                    {
+                        self.jump_root(path.to_owned());
+                    }
+                }
+                MouseEventKind::Down(Middle) => self.previous_root(),
+                _ => {}
+            }
+            return;
+        }
+        let tree = areas.tree;
+        if !tree.contains((mouse.column, mouse.row).into()) {
+            return;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollDown => self.down(),
+            MouseEventKind::ScrollUp => self.up(),
+            MouseEventKind::Down(button) => {
+                let index = self.list_state.offset() + usize::from(mouse.row - tree.y);
+                let Some(file) = self.files.iter().nth(index + 1) else {
+                    return;
+                };
+                self.list_state.select(Some(index));
+                match button {
+                    Left => {}
+                    Middle => self.change_root(),
+                    Right if file.metadata.is_dir() => self.expand_toggle(),
+                    Right => self.open(),
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn down(&mut self) {
@@ -751,11 +492,12 @@ impl<'a> Application<'a> {
 
     pub fn bottom(&mut self) {
         self.list_state
-            .select(Some(self.files.count() as usize - 2));
+            .select((self.files.count() as usize).checked_sub(2));
     }
 
     pub fn top(&mut self) {
-        self.list_state.select(Some(0));
+        self.list_state
+            .select((!self.files.descendants.is_empty()).then_some(0));
     }
 
     pub fn collapse(&mut self) {
@@ -782,7 +524,7 @@ impl<'a> Application<'a> {
                         expanded = Some(selected.path.clone());
                     }
                     Err(e) => {
-                        error!("Could not read directory: {}", e);
+                        self.failure("The directory could not be read.", e);
                     }
                 }
             }
@@ -806,32 +548,36 @@ impl<'a> Application<'a> {
         if let Err(e) = self.synchronize() {
             error!("Synchronization failed: {}", e);
         }
-        if let Err(e) = self.updater.send(()) {
-            error!("Could not send to channel: {}", e);
-        }
-
-        let tree_result = self.read_tree(self.files.path.clone());
-        match tree_result {
-            Ok(new_files) => {
-                self.files = new_files;
-                let count = self.files.count();
-
-                if let Some(selected) = self.list_state.selected() {
-                    // If there are no files left, select nothing.
-                    // If the last file was deleted, select the new last file.
-                    if count <= 1 {
-                        self.list_state.select(None);
-                    } else if selected > (count - 2) as usize {
-                        self.list_state.select(Some((count - 2) as usize));
-                    }
-                } else if count > 1 {
-                    self.list_state.select(Some(0));
-                }
+        self.update_status();
+        match self.read_tree(self.files.path.clone()) {
+            Ok(files) => {
+                let current = self.list_state.selected().unwrap_or_default();
+                let path = self.files.iter().nth(current + 1).map(|file| &file.path);
+                let selected = files
+                    .iter()
+                    .skip(1)
+                    .position(|file| Some(&file.path) == path)
+                    .or_else(|| {
+                        (files.count() as usize)
+                            .checked_sub(2)
+                            .map(|last| current.min(last))
+                    });
+                self.list_state.select(selected);
+                self.files = files;
             }
-            Err(e) => {
-                error!("Could not refresh file tree: {}", e);
-            }
+            Err(error) => self.failure("The directory could not be refreshed.", error),
         }
+    }
+
+    pub fn update_status(&self) {
+        if let Err(error) = self.updater.send(self.files.path.clone()) {
+            error!("Status update failed: {error}");
+        }
+    }
+
+    pub fn failure(&mut self, message: &'static str, error: impl Display) {
+        error!("{message} {error}");
+        self.notify(Level::Error, message);
     }
 
     pub fn selected_mut(&mut self) -> Option<&mut File> {
@@ -839,66 +585,45 @@ impl<'a> Application<'a> {
         find_target_file(&mut self.files, &mut 0, selected + 1)
     }
 
-    pub fn jump_root(&mut self, path: PathBuf) -> Result<(), Error> {
-        if path.is_dir() {
-            env::set_current_dir(path.clone());
-            self.updater.send(())?;
-            let root = Application::read_dir(path.clone(), self.configuration.show_hidden)?;
-            self.files = root;
-            if self.files.is_empty() {
-                self.list_state.select(None);
-            } else {
-                self.list_state.select(Some(0));
-            }
-            self.expanded = HashSet::new();
-            self.set_title()?;
+    pub fn jump_root(&mut self, path: PathBuf) {
+        if self.files.path == path {
+            return;
         }
-        Ok(())
-    }
-
-    pub fn change_root(&mut self) -> Result<(), Error> {
-        if let Some(selected) = self.selected() {
-            if selected.metadata.is_dir() {
-                env::set_current_dir(selected.path.clone());
-                self.updater.send(())?;
-                let root =
-                    Application::read_dir(selected.path.clone(), self.configuration.show_hidden)?;
+        let root = Self::read_dir(path.clone(), self.configuration.show_hidden).and_then(|root| {
+            env::set_current_dir(&path)?;
+            Ok(root)
+        });
+        match root {
+            Ok(root) => {
+                let previous = &self.files.path;
+                let selected = root
+                    .descendants
+                    .iter()
+                    .position(|file| file.path == *previous)
+                    .or_else(|| (!root.descendants.is_empty()).then_some(0));
+                self.list_state = ListState::default().with_selected(selected);
                 self.files = root;
-                if selected.is_empty() {
-                    self.list_state.select(None);
-                } else {
-                    self.list_state.select(Some(0));
+                self.expanded.clear();
+                self.status = Repository::default();
+                self.update_status();
+                if let Err(error) = self.set_title() {
+                    self.failure("The terminal title could not be updated.", error);
                 }
-                self.expanded = HashSet::new();
-                self.set_title()?;
             }
+            Err(error) => self.failure("The directory could not be opened.", error),
         }
-        Ok(())
     }
 
-    pub fn previous_root(&mut self) -> Result<(), Error> {
-        // Go back to the previous root position.
-        // If there is no previous root saved, go up one level.
-        let root = self.files.path.clone();
-        if let Some(path) = root.parent() {
-            env::set_current_dir(path)?;
-            self.updater.send(())?;
-            let root = Application::read_dir(path.to_owned(), self.configuration.show_hidden)?;
-            self.files_previous = self.files.path.clone();
-            self.files = root;
-            self.list_state.select(Some(0));
-            self.expanded = HashSet::new();
-            self.set_title()?;
+    pub fn change_root(&mut self) {
+        if let Some(selected) = self.selected().filter(|file| file.metadata.is_dir()) {
+            self.jump_root(selected.path);
         }
-        // Position the current line on the child from which we moved.
-        if let Some(name) = self.files_previous.file_name() {
-            self.search_exact(name.to_string_lossy().to_string());
-        }
-        Ok(())
     }
 
-    pub fn task_reload() {
-        //
+    pub fn previous_root(&mut self) {
+        if let Some(parent) = self.files.path.parent() {
+            self.jump_root(parent.to_owned());
+        }
     }
 
     pub fn mark(&mut self) {
@@ -937,7 +662,12 @@ impl<'a> Application<'a> {
     fn create_item(&mut self, command: &str, name: String) {
         let target_dir = self.get_target_directory();
         if let Err(e) = run_command_with_paths(command, &[target_dir, name.into()]) {
-            error!("Failed to create item: {}", e);
+            let message = if command == "fm-new-dir" {
+                "Directory creation failed."
+            } else {
+                "File creation failed."
+            };
+            self.failure(message, e);
         }
         self.refresh();
     }
@@ -1004,17 +734,24 @@ impl<'a> Application<'a> {
 
     pub fn synchronize(&mut self) -> Result<(), Error> {
         let was_connected = self.clipboard_connection.connected;
+        let retrying = self.clipboard_connection.retry_delay > INITIAL_RECONNECT_DELAY;
         let result = self.synchronize_inner();
         match result {
             Ok(()) => {
                 self.clipboard_connection.succeeded();
                 if !was_connected {
                     info!("Clipboard server connected");
+                    if retrying {
+                        self.clipboard_restored();
+                    }
                 }
                 Ok(())
             }
             Err(error) => {
                 self.clipboard_connection.failed();
+                if was_connected {
+                    self.clipboard_disconnected();
+                }
                 Err(error)
             }
         }
@@ -1133,41 +870,28 @@ impl<'a> Application<'a> {
     }
 
     pub fn cmd_shell(&mut self, command: String) {
-        // Use configured shell or fall back to defaults
-        let (shell, shell_args) = if !self.configuration.shell.is_empty() {
-            let shell = &self.configuration.shell[0];
-            let args: Vec<&str> = self.configuration.shell[1..]
-                .iter()
-                .map(|s| s.as_str())
-                .collect();
-            (shell.as_str(), args)
+        let mut shell = self.configuration.shell.iter();
+        let mut cmd = if let Some(program) = shell.next() {
+            let mut cmd = process::Command::new(program);
+            cmd.args(shell);
+            cmd
         } else {
-            ("sh", vec!["-c"])
+            let mut cmd = process::Command::new("sh");
+            cmd.arg("-c");
+            cmd
         };
-
-        let mut cmd = process::Command::new(shell);
-        for arg in &shell_args {
-            cmd.arg(arg);
-        }
-        cmd.arg(&command);
-
-        match cmd.spawn() {
-            Ok(mut child) => {
-                if let Err(e) = child.wait() {
-                    error!("Shell command failed: {}", e);
-                }
-            }
-            Err(e) => {
-                error!("Failed to execute shell '{}': {}", shell, e);
-            }
+        match cmd.arg(command).status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => self.failure("The shell command failed.", status),
+            Err(error) => self.failure("The shell command failed.", error),
         }
         self.refresh();
     }
 
-    pub fn cmd_path(&self) {
+    pub fn cmd_path(&mut self) {
         if let Some(selected) = self.selected() {
             if let Err(e) = run_command_with_paths("fm-cmd-path", &[selected.path]) {
-                error!("cmd_path failed: {}", e);
+                self.failure("The path could not be copied.", e);
             }
         }
     }
@@ -1176,7 +900,7 @@ impl<'a> Application<'a> {
     fn run_with_target_dir(&mut self, command: &str) {
         let target = self.get_target_directory();
         if let Err(e) = run_command_with_paths(command, &[target]) {
-            error!("{} failed: {}", command, e);
+            self.failure("The file operation failed.", e);
         }
         self.refresh();
     }
@@ -1239,6 +963,7 @@ impl<'a> Application<'a> {
                 Ok((copied, cut)) => (copied, cut, true),
                 Err(error) => {
                     self.clipboard_connection.failed();
+                    self.clipboard_disconnected();
                     error!(
                         "Could not take server clipboard, pasting from local state: {}",
                         error
@@ -1258,6 +983,9 @@ impl<'a> Application<'a> {
 
         let failed_copies = self.execute_paste("copy", &copied, &destination);
         let failed_cuts = self.execute_paste("cut", &cut, &destination);
+        if !failed_copies.is_empty() || !failed_cuts.is_empty() {
+            self.notify(Level::Error, "Some items could not be pasted.");
+        }
         self.restore_failed_items(failed_copies, failed_cuts);
 
         if taken_from_server && self.pending_clipboard.has_changes() {
@@ -1295,242 +1023,162 @@ impl<'a> Application<'a> {
         }
     }
 
-    pub fn cmd_pre(&mut self) {
-        disable_raw_mode().expect("could not disable raw mode");
-        let _size = self.terminal.size().expect("could not get terminal size");
-        execute!(
-            self.terminal.backend_mut(),
-            cursor::MoveTo(0, 0),
+    fn foreground(&mut self, program: &str, args: &[&OsStr]) -> Result<()> {
+        disable_raw_mode()?;
+        let terminal = self.terminal.backend_mut();
+        let result = execute!(
+            terminal,
             cursor::Show,
             DisableMouseCapture,
-            Clear(ClearType::All),
+            LeaveAlternateScreen
         )
-        .unwrap();
+        .map_err(Error::from)
+        .and_then(|_| run_command(program, args));
+        enable_raw_mode()?;
+        execute!(terminal, EnterAlternateScreen, cursor::Hide)?;
+        if self.configuration.mouse {
+            execute!(terminal, EnableMouseCapture)?;
+        }
+        self.terminal.clear()?;
+        self.set_title()?;
+        result
     }
 
-    pub fn cmd_post(&mut self) {
-        execute!(
-            self.terminal.backend_mut(),
-            Clear(ClearType::All),
-            cursor::MoveTo(0, 0),
-            EnterAlternateScreen,
-            cursor::Hide,
-            EnableMouseCapture
+    fn interactive(&mut self, program: &str, args: &[&OsStr]) {
+        if let Err(error) = self.foreground(program, args) {
+            self.failure("The action failed.", error);
+        }
+    }
+
+    fn launch(&mut self, program: &str, arg: Option<&OsStr>) {
+        let path = env::var_os("PATH").unwrap_or_default();
+        let executable = env::split_paths(&path)
+            .map(|dir| dir.join(program))
+            .find(|file| {
+                file.metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            });
+        let Some(executable) = executable else {
+            self.failure("The application was not found.", program);
+            return;
+        };
+        match process::Command::new("setsid")
+            .arg("--fork")
+            .arg(executable)
+            .args(arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) if status.success() => {}
+            Ok(status) => self.failure(
+                "The application could not start.",
+                format_args!("{program}: {status}"),
+            ),
+            Err(error) => self.failure(
+                "The application could not start.",
+                format_args!("{program}: {error}"),
+            ),
+        }
+    }
+
+    fn selection_argument(&self) -> Option<String> {
+        let mut paths = self.marked();
+        if paths.is_empty() {
+            paths.push(self.selected()?.path);
+        }
+        Some(
+            paths
+                .iter()
+                .map(|path| format!("\"{}\"", path.display()))
+                .collect::<Vec<_>>()
+                .join(" "),
         )
-        .unwrap();
-        enable_raw_mode().expect("could not enable raw mode");
-        let _ = self.terminal.clear();
-        let _ = self.draw();
-        let _ = self.set_title();
     }
 
     pub fn trash(&mut self) {
-        let marked = self.marked();
-        if marked.is_empty() {
-            if let Some(selected) = self.selected() {
-                let mut child = process::Command::new("fm-trash")
-                    .arg(format!("\"{}\"", selected.path.display()))
-                    .spawn()
-                    .expect("failed to execute process");
-                child.wait().expect("child process failed");
-                self.refresh();
+        if let Some(paths) = self.selection_argument() {
+            if let Err(error) = run_command_with_strings("fm-trash", &[&paths]) {
+                self.failure("The items could not be moved to the trash.", error);
             }
-        } else {
-            let mut marked_str = String::default();
-            for path in marked {
-                if marked_str.is_empty() {
-                    marked_str = format!("\"{}\"", path.display());
-                } else {
-                    marked_str = format!("{} \"{}\"", marked_str, path.display());
-                }
-            }
-            let mut child = process::Command::new("fm-trash")
-                .arg(marked_str)
-                .spawn()
-                .expect("failed to execute process");
-            child.wait().expect("child process failed");
             self.refresh();
         }
     }
 
     pub fn preview(&mut self) {
-        if let Some(selected) = self.selected() {
-            self.cmd_pre();
-
-            let mut child = process::Command::new("fm-preview")
-                .arg(selected.path)
-                .spawn()
-                .expect("failed to execute process");
-            child.wait().expect("child process failed");
-            self.cmd_post();
+        if let Some(file) = self.selected() {
+            self.interactive("fm-preview", &[file.path.as_os_str()]);
         }
     }
 
-    pub fn open(&self) {
-        if let Some(selected) = self.selected() {
-            let mut child = process::Command::new("fm-open")
-                .arg(selected.path)
-                .spawn()
-                .expect("failed to execute process");
-            child.wait().expect("child process failed");
+    pub fn open(&mut self) {
+        if let Some(file) = self.selected() {
+            self.launch("fm-open", Some(file.path.as_os_str()));
         }
     }
 
     pub fn rename(&mut self) {
-        self.cmd_pre();
-        let marked = self.marked();
-        if marked.is_empty() {
-            if let Some(selected) = self.selected() {
-                let mut child = process::Command::new("fm-rename")
-                    .arg(format!("\"{}\"", selected.path.to_string_lossy()))
-                    .spawn()
-                    .expect("failed to execute process");
-                child.wait().expect("child process failed");
-            }
-        } else {
-            let mut marked_str = String::default();
-            for path in marked {
-                if marked_str.is_empty() {
-                    marked_str = format!("\"{}\"", path.to_string_lossy());
-                } else {
-                    marked_str = format!("{} \"{}\"", marked_str, path.to_string_lossy());
-                }
-            }
-            let mut child = process::Command::new("fm-rename")
-                .arg(marked_str)
-                .spawn()
-                .expect("failed to execute process");
-            child.wait().expect("child process failed");
+        if let Some(paths) = self.selection_argument() {
+            self.interactive("fm-rename", &[OsStr::new(&paths)]);
+            self.refresh();
         }
-        self.cmd_post();
-        self.refresh();
     }
 
     pub fn edit(&mut self) {
-        if let Some(selected) = self.selected() {
-            self.cmd_pre();
-            let mut child = process::Command::new("vim")
-                .arg(selected.path)
-                .spawn()
-                .expect("failed to execute process");
-            child.wait().expect("child process failed");
-            self.cmd_post();
+        if let Some(file) = self.selected() {
+            self.interactive("vim", &[file.path.as_os_str()]);
+            self.refresh();
         }
     }
 
-    pub fn editnox(&self) {
-        if let Some(selected) = self.selected() {
-            let mut child = process::Command::new("window-edit-no")
-                .arg(selected.path)
-                .spawn()
-                .expect("failed to execute process");
-            child.wait().expect("child process failed");
+    pub fn editnox(&mut self) {
+        if let Some(file) = self.selected() {
+            self.launch("window-edit-no", Some(file.path.as_os_str()));
         }
     }
 
-    pub fn editx(&self) {
-        if let Some(selected) = self.selected() {
-            let mut child = process::Command::new("window-edit")
-                .arg(selected.path)
-                .spawn()
-                .expect("failed to execute process");
-            child.wait().expect("child process failed");
+    pub fn editx(&mut self) {
+        if let Some(file) = self.selected() {
+            self.launch("window-edit", Some(file.path.as_os_str()));
         }
     }
 
-    pub fn editx_path(&self, path: PathBuf) {
-        let mut child = process::Command::new("window-edit")
-            .arg(path)
-            .spawn()
-            .expect("failed to execute process");
-        child.wait().expect("child process failed");
-    }
-
-    pub fn file_manager(&self) {
-        if let Some(selected) = self.selected() {
-            if selected.metadata.is_dir() {
-                let mut child = process::Command::new("directory.default")
-                    .arg(selected.path.clone())
-                    .spawn()
-                    .expect("failed to execute process");
-                child.wait().expect("child process failed");
-            } else if let Some(parent) = selected.path.parent() {
-                let mut child = process::Command::new("directory.default")
-                    .arg(parent)
-                    .spawn()
-                    .expect("failed to execute process");
-                child.wait().expect("child process failed");
-            }
-        }
+    pub fn file_manager(&mut self) {
+        self.launch(
+            "directory.default",
+            Some(self.get_target_directory().as_os_str()),
+        );
     }
 
     pub fn shell(&mut self) {
-        self.cmd_pre();
-        self.terminal
-            .backend_mut()
-            .execute(LeaveAlternateScreen)
-            .expect("could not leave alternate screen");
-        let mut child = process::Command::new("fm-shell")
-            .spawn()
-            .expect("failed to execute process");
-        child.wait().expect("child process failed");
-        self.cmd_post();
+        self.interactive("fm-shell", &[]);
+        self.refresh();
     }
 
-    pub fn shellx(&self) {
-        if let Some(selected) = self.selected() {
-            if selected.metadata.is_dir() {
-                let mut child = process::Command::new("fm-shellx")
-                    .arg(selected.path.clone())
-                    .spawn()
-                    .expect("failed to execute process");
-                child.wait().expect("child process failed");
-            } else if let Some(parent) = selected.path.parent() {
-                let mut child = process::Command::new("fm-shellx")
-                    .arg(parent)
-                    .spawn()
-                    .expect("failed to execute process");
-                child.wait().expect("child process failed");
-            }
-        }
+    pub fn shellx(&mut self) {
+        self.launch("fm-shellx", Some(self.get_target_directory().as_os_str()));
     }
 
-    pub fn shellx_root(&self) {
-        let mut child = process::Command::new("fm-shellx")
-            .arg(self.files.path.clone())
-            .spawn()
-            .expect("failed to execute process");
-        child.wait().expect("child process failed");
+    pub fn shellx_root(&mut self) {
+        self.launch("fm-shellx", Some(self.files.path.clone().as_os_str()));
     }
 
-    pub fn images(&self) {
-        let mut child = process::Command::new("fm-images")
-            .spawn()
-            .expect("failed to execute process");
-        child.wait().expect("child process failed");
+    pub fn images(&mut self) {
+        self.launch("fm-images", None);
     }
 
     pub fn search(&mut self, input: String) {
-        let input_lower = input.to_lowercase();
-        for (i, file) in self.files.iter().enumerate() {
-            if let Some(name) = file.path.file_name() {
-                if name.to_string_lossy().to_lowercase().contains(&input_lower) {
-                    self.list_state.select(Some(i.saturating_sub(1)));
-                    break;
-                }
-            }
-        }
-    }
-
-    pub fn search_exact(&mut self, input: String) {
-        let input_lower = input.to_lowercase();
-        for (i, file) in self.files.iter().enumerate() {
-            if let Some(name) = file.path.file_name() {
-                if name.to_string_lossy().to_lowercase() == input_lower {
-                    self.list_state.select(Some(i.saturating_sub(1)));
-                    break;
-                }
-            }
+        let query = input.to_lowercase();
+        let found = self.files.iter().skip(1).position(|file| {
+            file.path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(&query))
+        });
+        if let Some(index) = found {
+            self.list_state.select(Some(index));
+        } else {
+            self.notify(Level::Warning, "No files match the search.");
         }
     }
 
@@ -1540,173 +1188,69 @@ impl<'a> Application<'a> {
     }
 
     pub fn search_all(&mut self) -> Result<(), Error> {
-        self.cmd_pre();
-        let mut child = process::Command::new("fm-search-all")
-            .arg(self.files.path.clone())
-            .spawn()?;
-        child.wait()?;
-        //let path = String::from_utf8_lossy(&output.stdout);
+        let root = self.files.path.clone();
+        self.foreground("fm-search-all", &[root.as_os_str()])?;
         let contents = fs::read_to_string("/tmp/fm-search-all")?;
         if !contents.is_empty() {
             let path = PathBuf::from(contents);
             if path.is_dir() {
-                self.jump_root(path)?;
+                self.jump_root(path);
             } else {
-                self.editx_path(path);
+                self.launch("window-edit", Some(path.as_os_str()));
             }
         }
-        self.cmd_post();
         Ok(())
     }
 
-    pub fn vscode(&self) {
-        if let Some(selected) = self.selected() {
-            let mut child = process::Command::new("vscode.default")
-                .arg(selected.path)
-                .spawn()
-                .expect("failed to execute process");
-            child.wait().expect("child process failed");
+    pub fn vscode(&mut self) {
+        if let Some(file) = self.selected() {
+            self.launch("vscode.default", Some(file.path.as_os_str()));
         }
     }
 
-    pub fn vscode_root(&self) {
-        let mut child = process::Command::new("vscode.default")
-            .arg(self.files.path.clone())
-            .spawn()
-            .expect("failed to execute process");
-        child.wait().expect("child process failed");
+    pub fn vscode_root(&mut self) {
+        self.launch("vscode.default", Some(self.files.path.clone().as_os_str()));
     }
 
-    pub fn drag_and_drop(&self) {
-        let marked = self.marked();
-        if marked.is_empty() {
-            if let Some(selected) = self.selected() {
-                let mut child = process::Command::new("fm-drag-and-drop")
-                    .arg(selected.path)
-                    .spawn()
-                    .expect("failed to execute process");
-                child.wait().expect("child process failed");
+    pub fn drag_and_drop(&mut self) {
+        if self.marked.is_empty() {
+            if let Some(file) = self.selected() {
+                self.launch("fm-drag-and-drop", Some(file.path.as_os_str()));
             }
-        } else {
-            let mut marked_str = String::default();
-            for path in marked {
-                if marked_str.is_empty() {
-                    marked_str = format!("\"{}\"", path.to_string_lossy());
-                } else {
-                    marked_str = format!("{} \"{}\"", marked_str, path.to_string_lossy());
-                }
-            }
-            let mut child = process::Command::new("fm-drag-and-drop")
-                .arg(marked_str)
-                .spawn()
-                .expect("failed to execute process");
-            child.wait().expect("child process failed");
+        } else if let Some(paths) = self.selection_argument() {
+            self.launch("fm-drag-and-drop", Some(OsStr::new(&paths)));
         }
     }
 
     pub fn git_log(&mut self) {
-        self.cmd_pre();
-        let mut child = process::Command::new("fm-git-log")
-            .spawn()
-            .expect("failed to execute process");
-        child.wait().expect("child process failed");
-        self.cmd_post();
+        self.interactive("fm-git-log", &[]);
     }
 
     pub fn read_dir(dir: PathBuf, show_hidden: bool) -> Result<File> {
-        let metadata = fs::metadata(&dir)?;
-        let metadata_extra = fs::symlink_metadata(&dir)?;
-        let mut descendants: Vec<File> = Vec::new();
-
-        for entry in fs::read_dir(&dir)? {
+        let mut root = File::load(dir)?;
+        for entry in fs::read_dir(&root.path)? {
             let entry = entry?;
-            if !show_hidden {
-                if let Some(name) = entry.path().file_name() {
-                    if name.to_string_lossy().starts_with('.') {
-                        continue;
-                    }
-                }
+            if !show_hidden && entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
             }
-
-            let metadata = match fs::metadata(entry.path()) {
-                Err(error) => match error.kind() {
-                    ErrorKind::NotFound => {
-                        error!("could not read file metadata: {}", entry.path().display());
-                        continue;
-                    }
-                    _ => return Err(error.into()),
-                },
-                Ok(metadata) => metadata,
-            };
-            let metadata_extra = match fs::symlink_metadata(entry.path()) {
-                Err(error) => match error.kind() {
-                    ErrorKind::NotFound => {
-                        error!(
-                            "could not read file symlink metadata: {}",
-                            entry.path().display()
-                        );
-                        continue;
-                    }
-                    _ => return Err(error.into()),
-                },
-                Ok(metadata) => metadata,
-            };
-
-            let descendant = File {
-                path: entry.path(),
-                metadata,
-                metadata_extra,
-                descendants: vec![],
-            };
-            descendants.push(descendant);
+            match File::load(entry.path()) {
+                Ok(file) => root.descendants.push(file),
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
-        descendants.sort();
-
-        Ok(File {
-            path: dir,
-            metadata,
-            metadata_extra,
-            descendants,
-        })
+        root.descendants.sort();
+        Ok(root)
     }
 
-    pub fn read_tree(&self, dir: PathBuf) -> Result<File, Error> {
-        let metadata = fs::metadata(&dir)?;
-        let metadata_extra = fs::symlink_metadata(&dir)?;
-        let mut descendants: Vec<File> = Vec::new();
-
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            if !self.configuration.show_hidden {
-                if let Some(name) = entry.path().file_name() {
-                    if name.to_string_lossy().starts_with('.') {
-                        continue;
-                    }
-                }
+    pub fn read_tree(&self, dir: PathBuf) -> Result<File> {
+        let mut root = Self::read_dir(dir, self.configuration.show_hidden)?;
+        for file in &mut root.descendants {
+            if file.metadata.is_dir() && self.expanded.contains(&file.path) {
+                *file = self.read_tree(file.path.clone())?;
             }
-            let metadata = fs::metadata(entry.path())?;
-            let metadata_extra = fs::symlink_metadata(entry.path())?;
-
-            let descendant = if metadata.is_dir() && self.expanded.contains(&entry.path()) {
-                self.read_tree(entry.path())?
-            } else {
-                File {
-                    path: entry.path(),
-                    metadata,
-                    metadata_extra,
-                    descendants: vec![],
-                }
-            };
-            descendants.push(descendant);
         }
-        descendants.sort();
-
-        Ok(File {
-            path: dir,
-            metadata,
-            metadata_extra,
-            descendants,
-        })
+        Ok(root)
     }
 
     pub fn quit(&mut self) -> Result<(), Error> {

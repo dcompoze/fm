@@ -1,8 +1,8 @@
+use crate::ui;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 const HOTKEYS: &[(&str, &str)] = &[
@@ -43,7 +43,7 @@ const HOTKEYS: &[(&str, &str)] = &[
     ("Shift+l", "Git log"),
     ("Shift+z", "Toggle hidden files"),
     ("Ctrl+r", "Refresh"),
-    (":", "Command entry"),
+    (":", "Commands"),
     ("h", "Confirm file chooser"),
     ("q", "Quit"),
     ("Shift+q", "Quit and change directory"),
@@ -52,7 +52,8 @@ const HOTKEYS: &[(&str, &str)] = &[
     ("S-Tab, Up", "Previous command suggestion"),
     ("Left, Right", "Command column"),
     ("Enter", "Run selected command"),
-    ("Esc", "Cancel command (entry mode)"),
+    ("Ctrl+u", "Clear command input"),
+    ("Esc", "Close popup"),
 ];
 
 #[derive(Default)]
@@ -94,27 +95,11 @@ impl Help {
         self.offset = (self.offset + 1).min(HOTKEYS.len());
     }
 
-    pub fn render(&mut self, frame: &mut Frame<'_>) {
-        let size = frame.area();
-        let columns = if size.width >= 96 { 2 } else { 1 };
+    pub fn render(&mut self, frame: &mut Frame<'_>, size: Rect) {
+        let columns = if size.width >= 98 { 2 } else { 1 };
         let rows = HOTKEYS.len().div_ceil(columns);
-        let width = (columns as u16 * 47 + 2).min(size.width);
-        let height = (rows as u16 + 2).min(size.height.saturating_sub(2));
-        let area = Rect::new(
-            size.x + (size.width - width) / 2,
-            size.y + (size.height - height) / 2,
-            width,
-            height,
-        );
-        let style = Style::default().fg(Color::White).bg(Color::Rgb(24, 26, 28));
-        let block = Block::default()
-            .title("Hotkeys")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Rgb(180, 180, 180)))
-            .style(style);
-        let inner = block.inner(area);
-        frame.render_widget(Clear, area);
-        frame.render_widget(block, area);
+        let area = ui::centered(size, columns as u16 * 47 + 4, rows as u16 + 2);
+        let inner = ui::popup(frame, area, "Hotkeys");
         let visible_rows = inner.height as usize;
         self.offset = self.offset.min(rows.saturating_sub(visible_rows));
         let column_width = inner.width / columns as u16;
@@ -124,7 +109,7 @@ impl Help {
                 .filter_map(|row| HOTKEYS.get(column * rows + row))
                 .map(|(keys, action)| {
                     Line::from(vec![
-                        Span::styled(format!("{keys:<12}"), Style::default().fg(Color::Cyan)),
+                        Span::styled(format!("{keys:<12}"), ui::ACCENT),
                         Span::raw(*action),
                     ])
                 })
@@ -175,7 +160,7 @@ mod tests {
         for (width, height) in [(120, 40), (80, 24), (30, 10), (1, 1), (0, 0)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height))?;
             help.offset = HOTKEYS.len();
-            terminal.draw(|frame| help.render(frame))?;
+            terminal.draw(|frame| help.render(frame, ui::layout(frame.area()).modal))?;
             if width == 120 {
                 let buffer = terminal.backend().buffer();
                 let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();

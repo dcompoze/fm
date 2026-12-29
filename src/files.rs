@@ -1,5 +1,5 @@
 #![allow(unused)]
-use std::cell::RefCell;
+use std::cell::OnceCell;
 use std::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd};
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
@@ -19,6 +19,7 @@ pub struct File {
     pub metadata: fs::Metadata,
     pub metadata_extra: fs::Metadata,
     pub descendants: Vec<File>,
+    pub count: OnceCell<Option<usize>>,
 }
 
 impl Ord for File {
@@ -137,11 +138,20 @@ pub fn apply_to_all<'a>(
 }
 
 impl File {
-    pub fn is_empty(&self) -> bool {
-        self.metadata.is_dir()
-            && fs::read_dir(&self.path)
-                .map(|d| d.count() == 0)
-                .unwrap_or(false)
+    pub fn load(path: PathBuf) -> io::Result<Self> {
+        let metadata_extra = fs::symlink_metadata(&path)?;
+        let metadata = if metadata_extra.is_symlink() {
+            fs::metadata(&path).unwrap_or_else(|_| metadata_extra.clone())
+        } else {
+            metadata_extra.clone()
+        };
+        Ok(Self {
+            path,
+            metadata,
+            metadata_extra,
+            descendants: Vec::new(),
+            count: OnceCell::new(),
+        })
     }
 
     fn format_file_size(size: u64) -> String {
@@ -169,22 +179,11 @@ impl File {
 
     pub fn info_count<'a>(&self) -> Result<Span<'a>, Error> {
         if self.metadata.is_dir() {
-            let mut count = 0;
-            match fs::read_dir(self.path.clone()) {
-                Ok(entries) => {
-                    for entry in entries {
-                        count += 1;
-                    }
-                }
-                Err(error) => {
-                    if error.kind() == io::ErrorKind::PermissionDenied {
-                        return Ok(Span::styled("0", Style::default().fg(Color::Red)));
-                    }
-                }
-            }
-            Ok(Span::styled(
-                format!("{}", count),
-                Style::default().fg(Color::Blue),
+            let count = self
+                .count
+                .get_or_init(|| fs::read_dir(&self.path).ok().map(Iterator::count));
+            Ok(Span::raw(
+                count.map_or_else(|| "?".into(), |value| value.to_string()),
             ))
         } else {
             Ok(Span::styled(

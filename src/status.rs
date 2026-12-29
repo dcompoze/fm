@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use serde::Deserialize;
+use unicode_width::UnicodeWidthStr;
 
-use crate::{application::Application, ui};
+use crate::{application::Application, config::Programs, ui};
 
 const DISCONNECTED: &str = "The shared clipboard is offline.";
 
@@ -22,12 +23,8 @@ pub struct Repository {
     pub modules: HashSet<PathBuf>,
 }
 
-fn output(root: &Path, program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program)
-        .args(args)
-        .current_dir(root)
-        .output()
-        .ok()?;
+fn output(root: &Path, mut program: Command) -> Option<String> {
+    let output = program.current_dir(root).output().ok()?;
     output
         .status
         .success()
@@ -35,18 +32,14 @@ fn output(root: &Path, program: &str, args: &[&str]) -> Option<String> {
 }
 
 impl Repository {
-    pub fn load(root: &Path) -> Self {
-        let (branch, changes) = if let Some(text) = output(root, "fm-git-status", &[]) {
+    pub fn load(root: &Path, programs: &Programs) -> Self {
+        let (branch, changes) = if let Some(text) = output(root, programs.git_status.command()) {
             let mut fields = text.lines();
             (
                 fields.next().unwrap_or_default().to_owned(),
                 fields.collect::<Vec<_>>().join(" "),
             )
-        } else if let Some(text) = output(
-            root,
-            "git",
-            &["--no-optional-locks", "status", "--porcelain", "--branch"],
-        ) {
+        } else if let Some(text) = output(root, programs.git_fallback.command()) {
             let mut lines = text.lines();
             let head = lines.next().unwrap_or_default().trim_start_matches("## ");
             let name = head
@@ -69,7 +62,7 @@ impl Repository {
         if branch.is_empty() {
             return Self::default();
         }
-        let modules = output(root, "fm-git-modules", &[])
+        let modules = output(root, programs.git_modules.command())
             .unwrap_or_default()
             .lines()
             .map(|path| root.join(path))
@@ -78,8 +71,8 @@ impl Repository {
             branch,
             changes,
             modules,
-            lines: output(root, "fm-code-lines", &[]).unwrap_or_default(),
-            commits: output(root, "fm-commit-count", &[]).unwrap_or_default(),
+            lines: output(root, programs.code_lines.command()).unwrap_or_default(),
+            commits: output(root, programs.commit_count.command()).unwrap_or_default(),
         }
     }
 }
@@ -115,11 +108,16 @@ impl Application<'_> {
         }) {
             return;
         }
-        let seconds = if level == Level::Info { 3 } else { 5 };
+        let tui = &self.configuration.tui;
+        let seconds = if level == Level::Info {
+            tui.message_seconds
+        } else {
+            tui.alert_seconds
+        };
         self.notice = Some(Notice {
             level,
             text,
-            expires: now + Duration::from_secs(seconds),
+            expires: now + Duration::from_secs(seconds.into()),
         });
     }
 
@@ -130,99 +128,187 @@ impl Application<'_> {
     }
 
     pub fn statusbar(&self, width: usize) -> Paragraph<'static> {
+        let config = &self.configuration;
+        let theme = &config.tui.theme;
         if let Some(notice) = &self.notice {
             let style = match notice.level {
-                Level::Info => Style::default(),
-                Level::Warning => ui::WARNING,
-                Level::Error => ui::ERROR,
+                Level::Info => theme.success,
+                Level::Warning => theme.warning,
+                Level::Error => theme.error,
             };
             return Paragraph::new(Line::styled(format!(" {}", notice.text), style))
-                .style(ui::BASE);
+                .style(theme.statusline);
         }
-        let total = self.files.count().saturating_sub(1) as usize;
-        let position = self.list_state.selected().map_or(0, |i| i + 1).min(total);
         let selected = self
             .list_state
             .selected()
             .and_then(|i| self.files.iter().nth(i + 1));
-        let mut left = Line::default();
-        if let Some(file) = selected {
-            let mut kind = field("type", file.kind());
-            if kind.width() + 2 <= width {
-                left.spans.push(Span::raw(" "));
-                left.spans.append(&mut kind.spans);
-            }
-        }
-        let count = format!("{position}/{total}");
-        let remaining = width.saturating_sub(left.width() + 2);
-        let mut right = if count.len() + 7 <= remaining {
-            field("item", &count)
-        } else if left.spans.is_empty() || count.len() < remaining {
-            Line::raw(count)
-        } else {
-            Line::default()
-        };
-        if right.width() < width {
-            right.spans.push(Span::raw(" "));
-        }
-        let mut add = |key: &'static str, text: &str| {
-            if text.is_empty() {
-                return;
-            }
-            let gap = if left.spans.is_empty() { " " } else { " · " };
-            let available =
-                width.saturating_sub(left.width() + gap.chars().count() + right.width() + 2);
-            let limit = available.saturating_sub(key.len() + 2);
-            let mut pair = if matches!(key, "target" | "branch") && limit >= 4 {
-                field(key, &ui::tail(text, limit))
-            } else {
-                field(key, text)
-            };
-            if pair.width() <= available {
-                left.spans.push(Span::styled(gap, ui::MUTED));
-                left.spans.append(&mut pair.spans);
-            }
-        };
-        if let Some(file) = selected {
-            if file.metadata_extra.is_symlink() {
-                if let Ok(target) = fs::read_link(&file.path) {
-                    add("target", &target.to_string_lossy());
-                }
-            } else if file.is_hardlink() {
-                add("links", &file.metadata.nlink().to_string());
-                add("inode", &file.metadata.ino().to_string());
-            }
-        }
-        for (key, count) in [
-            ("marked", self.marked.len()),
-            ("copied", self.copied.len()),
-            ("cut", self.cut.len()),
-        ] {
-            if count > 0 {
-                add(key, &count.to_string());
-            }
-        }
-        if self.configuration.show_hidden {
-            add("hidden", "on");
-        }
         let repo = &self.status;
-        add("branch", &repo.branch);
-        add("changes", &repo.changes);
-        if !repo.modules.is_empty() {
-            add("modules", &repo.modules.len().to_string());
+        let count = |n: usize| (n > 0).then(|| n.to_string());
+        let value = |field: Field| -> Option<String> {
+            match field {
+                Field::Type => Some(selected?.kind().into()),
+                Field::Target => {
+                    fs::read_link(&selected.filter(|f| f.metadata_extra.is_symlink())?.path)
+                        .ok()
+                        .map(|path| path.to_string_lossy().into_owned())
+                }
+                Field::Links => Some(
+                    selected
+                        .filter(|f| f.is_hardlink())?
+                        .metadata
+                        .nlink()
+                        .to_string(),
+                ),
+                Field::Inode => Some(
+                    selected
+                        .filter(|f| f.is_hardlink())?
+                        .metadata
+                        .ino()
+                        .to_string(),
+                ),
+                Field::Marked => count(self.marked.len()),
+                Field::Copied => count(self.copied.len()),
+                Field::Cut => count(self.cut.len()),
+                Field::Hidden => config.show_hidden.then(|| "on".into()),
+                Field::Branch => Some(repo.branch.clone()),
+                Field::Changes => Some(repo.changes.clone()),
+                Field::Modules => count(repo.modules.len()),
+                Field::Lines => Some(repo.lines.clone()),
+                Field::Commits => Some(repo.commits.clone()),
+                Field::Item => {
+                    let total = self.files.count().saturating_sub(1) as usize;
+                    let position = self.list_state.selected().map_or(0, |i| i + 1).min(total);
+                    Some(format!("{position}/{total}"))
+                }
+            }
+        };
+        let fields = |keys: &[Field]| {
+            keys.iter()
+                .copied()
+                .filter_map(|key| {
+                    value(key)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| (key, ui::clean(&v)))
+                })
+                .collect::<Vec<_>>()
+        };
+        let gap = config.separator(config.status_line_spacing);
+        let group = |items: &[(Field, String)], available: usize| {
+            let mut line = Line::default();
+            for (key, value) in items {
+                let separator = if line.spans.is_empty() { "" } else { &gap };
+                let room = available.saturating_sub(line.width() + separator.width());
+                let label = format!("{}: ", key.name());
+                let limit = room.saturating_sub(label.width());
+                let (label, text) = if limit >= value.width() {
+                    (label, value.clone())
+                } else if matches!(key, Field::Target | Field::Branch) && limit >= 4 {
+                    (label, ui::tail(value, limit))
+                } else if matches!(key, Field::Item) && room >= value.width() {
+                    (String::new(), value.clone())
+                } else {
+                    continue;
+                };
+                line.spans
+                    .push(Span::styled(format!("{separator}{label}"), theme.hint));
+                line.spans.push(Span::raw(text));
+            }
+            line
+        };
+        let layout = &config.status;
+        let left = fields(&layout.left);
+        let available = width.saturating_sub(2);
+        let reserved = match left.first() {
+            Some((Field::Type, text)) => {
+                let width = "type: ".width() + text.width();
+                if width <= available {
+                    width + 2
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        let right = group(&fields(&layout.right), available.saturating_sub(reserved));
+        let edge = right.width().max(reserved.saturating_sub(2));
+        let center = group(
+            &fields(&layout.center),
+            available.saturating_sub(2 * (edge + 2)),
+        );
+        let end = available.saturating_sub(right.width());
+        let middle = (available - center.width()) / 2;
+        let limit = if center.width() > 0 {
+            middle.saturating_sub(2)
+        } else if right.width() > 0 {
+            end.saturating_sub(2)
+        } else {
+            available
+        };
+        let mut line = Line::raw(" ");
+        line.spans.extend(group(&left, limit).spans);
+        for (start, section) in [(middle, center), (end, right)] {
+            if !section.spans.is_empty() {
+                line.spans.push(Span::raw(
+                    " ".repeat((start + 1).saturating_sub(line.width())),
+                ));
+                line.spans.extend(section.spans);
+            }
         }
-        add("lines", &repo.lines);
-        add("commits", &repo.commits);
-        let gap = width.saturating_sub(left.width() + right.width());
-        left.spans.push(Span::raw(" ".repeat(gap)));
-        left.spans.extend(right.spans);
-        Paragraph::new(left).style(ui::BASE)
+        Paragraph::new(line).style(theme.statusline)
     }
 }
 
-fn field(key: &'static str, value: &str) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("{key}: "), ui::MUTED),
-        Span::raw(ui::clean(value)),
-    ])
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Status {
+    left: Vec<Field>,
+    center: Vec<Field>,
+    right: Vec<Field>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Field {
+    Type,
+    #[serde(alias = "link")]
+    Target,
+    Links,
+    Inode,
+    Marked,
+    Copied,
+    Cut,
+    Hidden,
+    #[serde(alias = "git_branch")]
+    Branch,
+    Changes,
+    #[serde(alias = "git_submodules")]
+    Modules,
+    #[serde(alias = "lines_of_code")]
+    Lines,
+    #[serde(alias = "commit_count")]
+    Commits,
+    #[serde(alias = "item_count")]
+    Item,
+}
+
+impl Field {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Type => "type",
+            Self::Target => "target",
+            Self::Links => "links",
+            Self::Inode => "inode",
+            Self::Marked => "marked",
+            Self::Copied => "copied",
+            Self::Cut => "cut",
+            Self::Hidden => "hidden",
+            Self::Branch => "branch",
+            Self::Changes => "changes",
+            Self::Modules => "modules",
+            Self::Lines => "lines",
+            Self::Commits => "commits",
+            Self::Item => "item",
+        }
+    }
 }

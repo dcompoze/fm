@@ -19,11 +19,14 @@ fm [options...] [directory]
 \--config <path>
 	Specify config file location.
 
+\--override <key=value>
+	Override one TOML setting for this run. Repeat for each setting.
+
 # CONFIGURATION
 
 The file manager can be configured using a configuration file typically located in _$XDG_CONFIG_HOME/fm/config.toml_.
 
-A sample configuration file can be found in the git repository.
+The repository root contains the default _config.toml_. Omitted settings use the built-in defaults.
 
 # COMMANDS
 

@@ -1,0 +1,188 @@
+mouse = true
+show_hidden = false
+shell = ["zsh", "-c"]
+indent_first_level = false
+indent_guide = "│"
+indent_spaces = 3
+selection_symbol = "•"
+info = ["git", "size"]
+path_line_spacing = 2
+status_line_spacing = 2
+
+[status]
+left = ["type", "target", "links", "inode", "marked", "copied", "cut", "hidden", "branch", "changes", "modules", "lines", "commits"]
+center = []
+right = ["item"]
+
+[tui]
+rounded_borders = false
+tree_padding = 1
+separator = "·"
+message_seconds = 3
+alert_seconds = 5
+modal_min_width = 32
+modal_min_height = 6
+command_rows = 24
+
+[tui.theme]
+"ui.background" = { fg = "foreground", bg = "background" }
+"ui.border" = { fg = "border" }
+"ui.tabs" = { fg = "muted" }
+"ui.tabs.active" = { fg = "blue" }
+"ui.window.title" = { fg = "foreground" }
+"ui.statusline" = { fg = "foreground", bg = "background" }
+"ui.command" = { fg = "foreground", bg = "background" }
+"ui.popup" = { fg = "foreground", bg = "background" }
+"ui.highlight" = { bg = "highlight" }
+"ui.selection" = { fg = "magenta" }
+"ui.focus" = { fg = "accent" }
+"ui.hint" = { fg = "muted" }
+"ui.guide" = { fg = "guide" }
+"ui.copied" = { fg = "yellow" }
+"ui.cut" = { fg = "red" }
+success = { fg = "foreground" }
+warning = { fg = "warning" }
+error = { fg = "error" }
+"file.regular" = { fg = "foreground" }
+"file.directory" = { fg = "blue" }
+"file.module" = { fg = "cyan" }
+"file.link" = { fg = "cyan" }
+"file.executable" = { fg = "green" }
+"file.archive" = { fg = "red" }
+"file.audio" = { fg = "cyan" }
+"file.document" = { fg = "white" }
+"file.image" = { fg = "magenta" }
+"file.video" = { fg = "magenta" }
+
+[tui.theme.palette]
+background = "reset"
+foreground = "reset"
+border = "#656c76"
+highlight = "#272a2d"
+muted = "#a7acb3"
+guide = "#35393e"
+accent = "#9bedfd"
+warning = "#fcdd7d"
+error = "#fc7d7d"
+blue = "blue"
+cyan = "cyan"
+green = "green"
+magenta = "magenta"
+red = "red"
+white = "white"
+yellow = "yellow"
+
+[tui.keys.main]
+up = ["l", "Up"]
+down = ["k", "Down"]
+parent = "j"
+enter = ";"
+collapse = "Left"
+expand = "Right"
+toggle = "x"
+top = "g g"
+bottom = "g e"
+search = "/"
+find = "f"
+open = "o"
+preview = "i"
+mark = "Space"
+new_file = "n"
+new_dir = "Shift-n"
+rename = "r"
+copy = "y"
+cut = "c"
+paste = "p"
+paste_root = "Ctrl-p"
+clear = "Shift-c"
+trash = "Shift-t"
+edit = "e"
+edit_window = "Shift-e"
+edit_terminal = "Ctrl-e"
+shell = "s"
+shell_window = "Shift-s"
+shell_root = "Ctrl-s"
+vscode = "Shift-v"
+vscode_root = "Ctrl-v"
+file_manager = "Shift-f"
+images = "Shift-i"
+drag = "Shift-d"
+git_log = "Shift-l"
+hidden = "Shift-z"
+refresh = "Ctrl-r"
+commands = ":"
+confirm = "h"
+quit = "q"
+quit_change = "Shift-q"
+hotkeys = "?"
+copy_to = []
+move_to = []
+path = []
+run_shell = []
+
+[tui.keys.command]
+accept = "Enter"
+cancel = "Esc"
+complete = "Tab"
+previous_suggestion = ["Up", "Shift-Tab", "Ctrl-p", "Ctrl-l"]
+next_suggestion = ["Down", "Ctrl-n", "Ctrl-k"]
+left = "Left"
+right = "Right"
+start = "Home"
+end = "End"
+erase = "Backspace"
+delete = "Delete"
+clear = "Ctrl-u"
+
+[tui.keys.popup]
+cancel = ["Esc", "?"]
+up = ["l", "Up"]
+down = ["k", "Down"]
+
+[programs]
+open = ["fm-open"]
+edit = ["vim"]
+edit_window = ["window-edit"]
+edit_terminal = ["window-edit-no"]
+preview = ["fm-preview"]
+rename = ["fm-rename"]
+new_file = ["fm-new-file"]
+new_dir = ["fm-new-dir"]
+trash = ["fm-trash"]
+paste = ["fm-paste"]
+copy_to = ["fm-cmd-cp"]
+move_to = ["fm-cmd-mv"]
+path = ["fm-cmd-path"]
+file_manager = ["directory.default"]
+shell = ["fm-shell"]
+shell_window = ["fm-shellx"]
+images = ["fm-images"]
+vscode = ["vscode.default"]
+drag = ["fm-drag-and-drop"]
+find = ["fm-search-all"]
+git_log = ["fm-git-log"]
+git_status = ["fm-git-status"]
+git_fallback = ["git", "--no-optional-locks", "status", "--porcelain", "--branch"]
+git_modules = ["fm-git-modules"]
+code_lines = ["fm-code-lines"]
+commit_count = ["fm-commit-count"]
+
+[[files]]
+extensions = ["mp4", "mkv", "webm", "wav", "avi"]
+style = "video"
+
+[[files]]
+extensions = ["mp3"]
+style = "audio"
+
+[[files]]
+extensions = ["tar", "zip", "gz"]
+style = "archive"
+
+[[files]]
+extensions = ["jpg", "jpeg", "png", "svg", "webp", "gif"]
+style = "image"
+
+[[files]]
+extensions = ["epub", "pdf", "mobi", "azw", "ipynb"]
+style = "document"

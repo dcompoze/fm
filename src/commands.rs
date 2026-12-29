@@ -1,4 +1,9 @@
-use crate::{application::Application, ui};
+use crate::{
+    application::Application,
+    config::Tui,
+    keys::{Bindings, Command as Edit},
+    ui,
+};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -170,7 +175,7 @@ impl Commands {
         self.filter();
     }
 
-    fn edit(&mut self, key: KeyEvent) {
+    fn edit(&mut self, key: KeyEvent, bindings: &Bindings<Edit>) -> bool {
         let before = self.input[..self.cursor]
             .char_indices()
             .next_back()
@@ -179,48 +184,49 @@ impl Commands {
             .chars()
             .next()
             .map_or(self.cursor, |c| self.cursor + c.len_utf8());
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Esc => self.close(),
-            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.select(-1),
-            KeyCode::Tab => self.complete(self.selected),
-            KeyCode::Up | KeyCode::BackTab => self.select(-1),
-            KeyCode::Down => self.select(1),
-            KeyCode::Char('n' | 'k') if control => self.select(1),
-            KeyCode::Char('p' | 'l') if control => self.select(-1),
-            KeyCode::Left => self.cursor = before,
-            KeyCode::Right => self.cursor = after,
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.input.len(),
-            KeyCode::Backspace => {
+        match bindings.resolve(key) {
+            Some(Edit::Accept) => return true,
+            Some(Edit::Cancel) => self.close(),
+            Some(Edit::Complete) => self.complete(self.selected),
+            Some(Edit::PreviousSuggestion) => self.select(-1),
+            Some(Edit::NextSuggestion) => self.select(1),
+            Some(Edit::Left) => self.cursor = before,
+            Some(Edit::Right) => self.cursor = after,
+            Some(Edit::Start) => self.cursor = 0,
+            Some(Edit::End) => self.cursor = self.input.len(),
+            Some(Edit::Erase) => {
                 self.input.drain(before..self.cursor);
                 self.cursor = before;
                 self.filter();
             }
-            KeyCode::Delete => {
+            Some(Edit::Delete) => {
                 self.input.drain(self.cursor..after);
                 self.filter();
             }
-            KeyCode::Char('u') if control => self.open(String::new()),
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.insert(c.encode_utf8(&mut [0; 4]));
+            Some(Edit::Clear) => self.open(String::new()),
+            None => {
+                if let KeyCode::Char(c) = key.code {
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    {
+                        self.insert(c.encode_utf8(&mut [0; 4]));
+                    }
+                }
             }
-            _ => {}
         }
+        false
     }
 
-    fn layout(&self, available: Rect) -> CommandLayout {
+    fn layout(&self, available: Rect, tui: &Tui) -> CommandLayout {
         let (name, description) = ui::column_widths(COMMANDS.iter().copied().map(Command::label));
         let name_width = name + ui::COLUMN_GAP;
         let popup = ui::Popup::new(
+            tui,
             available,
             "Commands",
             name_width + description,
-            COMMANDS.len().min(24) + 1,
+            COMMANDS.len().min(usize::from(tui.command_rows)) + 1,
         );
         let inner = popup.inner;
         let list = Rect::new(
@@ -242,8 +248,8 @@ impl Commands {
         }
     }
 
-    fn mouse(&mut self, mouse: MouseEvent, available: Rect) {
-        let layout = self.layout(available);
+    fn mouse(&mut self, mouse: MouseEvent, available: Rect, tui: &Tui) {
+        let layout = self.layout(available, tui);
         let point = (mouse.column, mouse.row).into();
         match mouse.kind {
             MouseEventKind::ScrollUp => self.select(-1),
@@ -258,14 +264,14 @@ impl Commands {
         }
     }
 
-    pub fn render(&self, frame: &mut Frame<'_>, available: Rect) {
+    pub fn render(&self, frame: &mut Frame<'_>, available: Rect, tui: &Tui) {
         let CommandLayout {
             popup,
             list,
             offset,
             name_width,
-        } = self.layout(available);
-        popup.draw(frame);
+        } = self.layout(available, tui);
+        popup.draw(frame, tui);
         let inner = popup.inner;
         if inner.is_empty() {
             return;
@@ -273,7 +279,9 @@ impl Commands {
         let cursor = self.input[..self.cursor].width();
         let scroll = cursor.saturating_sub(usize::from(inner.width - 1));
         frame.render_widget(
-            Paragraph::new(self.input.as_str()).scroll((0, scroll.min(u16::MAX as usize) as u16)),
+            Paragraph::new(self.input.as_str())
+                .style(tui.theme.command)
+                .scroll((0, scroll.min(u16::MAX as usize) as u16)),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
         frame.set_cursor_position((inner.x + (cursor - scroll) as u16, inner.y));
@@ -281,7 +289,7 @@ impl Commands {
             return;
         }
         if self.items.is_empty() {
-            ui::placeholder(frame, list, "No match");
+            ui::placeholder(frame, list, "No match", tui.theme.hint);
             return;
         }
         for (row, command) in self
@@ -294,12 +302,12 @@ impl Commands {
             let (name, description) = command.label();
             let line = Line::from(vec![
                 Span::raw(format!("{name:<name_width$}")),
-                Span::styled(description, ui::MUTED),
+                Span::styled(description, tui.theme.hint),
             ]);
             let style = if row + offset == self.selected {
-                ui::HIGHLIGHT
+                tui.theme.highlight
             } else {
-                ui::BASE
+                tui.theme.popup
             };
             frame.render_widget(
                 Paragraph::new(line).style(style),
@@ -312,21 +320,26 @@ impl Commands {
 impl Application<'_> {
     pub fn command_event(&mut self, event: Event) -> anyhow::Result<()> {
         let commands = &mut self.commands;
+        let tui = &self.configuration.tui;
         match event {
-            Event::Mouse(mouse) => {
-                commands.mouse(mouse, ui::layout(self.terminal.get_frame().area()).modal)
-            }
+            Event::Mouse(mouse) => commands.mouse(
+                mouse,
+                ui::layout(self.terminal.get_frame().area(), tui).modal,
+                tui,
+            ),
             Event::Paste(text) => commands.insert(&text),
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if key.code != KeyCode::Enter {
-                    commands.edit(key);
-                } else if let Some(&command) = commands.items.get(commands.selected) {
-                    let argument = commands
-                        .invocation()
-                        .map_or("", |(_, args)| args)
-                        .to_owned();
-                    self.run_command(command, &argument)?;
+                if !commands.edit(key, &tui.keys.command) {
+                    return Ok(());
                 }
+                let Some(&command) = commands.items.get(commands.selected) else {
+                    return Ok(());
+                };
+                let argument = commands
+                    .invocation()
+                    .map_or("", |(_, args)| args)
+                    .to_owned();
+                self.run_command(command, &argument)?;
             }
             _ => {}
         }
@@ -336,6 +349,7 @@ impl Application<'_> {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::Config;
     use anyhow::Result;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -348,6 +362,7 @@ mod tests {
 
     #[test]
     fn filter_ranks_names_before_descriptions() {
+        let tui = Config::parse("", &[]).unwrap().tui;
         let mut commands = Commands::default();
         commands.open("SH".into());
         assert_eq!(commands.items[0], Command::Shell);
@@ -355,8 +370,8 @@ mod tests {
         assert!(commands.items.is_empty());
         commands.open("CREATE".into());
         assert_eq!(commands.items, [Command::NewDirectory, Command::NewFile]);
-        commands.edit(key(KeyCode::Down));
-        commands.edit(key(KeyCode::Tab));
+        commands.edit(key(KeyCode::Down), &tui.keys.command);
+        commands.edit(key(KeyCode::Tab), &tui.keys.command);
         assert_eq!(commands.input, "new-file ");
         assert_eq!(commands.items, [Command::NewFile]);
         commands.insert("a file.txt");
@@ -368,28 +383,30 @@ mod tests {
 
     #[test]
     fn cursor_edits_preserve_unicode_arguments() {
+        let tui = Config::parse("", &[]).unwrap().tui;
         let mut commands = Commands::default();
         commands.open(String::new());
         commands.insert(":sh echo 界x");
-        commands.edit(key(KeyCode::Left));
-        commands.edit(key(KeyCode::Backspace));
-        commands.edit(key(KeyCode::Char('ä')));
-        commands.edit(key(KeyCode::Delete));
+        commands.edit(key(KeyCode::Left), &tui.keys.command);
+        commands.edit(key(KeyCode::Backspace), &tui.keys.command);
+        commands.edit(key(KeyCode::Char('ä')), &tui.keys.command);
+        commands.edit(key(KeyCode::Delete), &tui.keys.command);
         assert_eq!(commands.invocation(), Some((Command::Shell, "echo ä")));
     }
 
     #[test]
     fn filtering_preserves_modal_bounds() -> Result<()> {
+        let tui = Config::parse("", &[]).unwrap().tui;
         let mut commands = Commands::default();
         let mut terminal = Terminal::new(TestBackend::new(100, 36))?;
         let area = terminal.get_frame().area();
-        let layout = commands.layout(area);
+        let layout = commands.layout(area, &tui);
         let bounds = layout.popup.area;
         let list = layout.list;
         assert_eq!(list.height as usize, COMMANDS.len());
         for input in ["", "new", "unknown", &"search 界".repeat(12)] {
             commands.open(input.to_owned());
-            terminal.draw(|frame| commands.render(frame, area))?;
+            terminal.draw(|frame| commands.render(frame, area, &tui))?;
             let buffer = terminal.backend().buffer();
             assert_eq!(buffer[(bounds.x, bounds.y)].symbol(), "┌");
             assert_eq!(
@@ -402,11 +419,11 @@ mod tests {
                 assert!(text.contains("new-file  Create a file"));
                 assert_eq!(
                     buffer[(list.x + layout.name_width as u16, list.y)].fg,
-                    ui::MUTED.fg.unwrap()
+                    tui.theme.hint.fg.unwrap()
                 );
                 assert_eq!(
                     buffer[(list.right() - 1, list.y)].bg,
-                    ui::HIGHLIGHT.bg.unwrap()
+                    tui.theme.highlight.bg.unwrap()
                 );
             }
             if input == "unknown" {
@@ -419,17 +436,18 @@ mod tests {
 
     #[test]
     fn selection_survives_small_terminals() -> Result<()> {
+        let tui = Config::parse("", &[]).unwrap().tui;
         let mut commands = Commands::default();
         commands.open("new".into());
-        commands.edit(key(KeyCode::Up));
+        commands.edit(key(KeyCode::Up), &tui.keys.command);
         for (width, height) in [(18, 4), (1, 1), (0, 0)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height))?;
-            terminal.draw(|frame| commands.render(frame, frame.area()))?;
+            terminal.draw(|frame| commands.render(frame, frame.area(), &tui))?;
             if width == 18 {
                 let buffer = terminal.backend().buffer();
                 let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
                 assert!(text.contains("new-file"));
-                assert_eq!(buffer[(1, 2)].bg, ui::HIGHLIGHT.bg.unwrap());
+                assert_eq!(buffer[(1, 2)].bg, tui.theme.highlight.bg.unwrap());
             }
         }
         Ok(())

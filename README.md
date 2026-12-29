@@ -40,9 +40,17 @@ This is a list of features and design decisions for `fm`:
 
 ## Configuration
 
-The file manager can be configured using a configuration file typically located in `$XDG_CONFIG_HOME/fm/config.toml`.
+On first launch, `fm` copies the built-in [defaults](config.toml) to `$XDG_CONFIG_HOME/fm/config.toml` (usually `~/.config/fm/config.toml`). You can keep only the settings you change. Tables inherit missing values. Arrays replace the entire default list.
 
-A sample configuration file can be found in `desktop/config.toml` in this repository.
+- Set tree indentation, spacing, the selection marker and visible file information at the top level.
+- Use `[status]` to order fields on the left, in the center and on the right.
+- Use `[tui.keys.main]`, `[tui.keys.command]` and `[tui.keys.popup]` for shortcuts. An action accepts one key, a list of alternatives or `[]` to disable it. Separate keys in a main view sequence with spaces, as in `top = "g g"`.
+- Define colors in `[tui.theme.palette]`. In `[tui.theme]`, use palette names for `fg` and `bg` and an optional `modifiers` list. Each `[[files]]` rule maps extensions to a style such as `image` for `"file.image"`.
+- In `[programs]`, put the executable first and each argument in a separate array element.
+
+Move old `[keys]` and `[style]` settings to the new key and theme sections. The old sections are ignored.
+
+Use `fm --config ./config.toml` to load a different file. Repeat `--override` for each setting you want to change for one run, as in `fm --override show_hidden=true --override mouse=false`. The last value for each key wins.
 
 ## Navigation
 
@@ -52,7 +60,7 @@ The status bar starts with the selected item's filesystem type and shows Git inf
 
 ## Keybindings
 
-**Note:** Keybindings can be changed in the configuration file.
+The table lists default shortcuts. The Hotkeys modal shows your active bindings.
 
 | Key | Description |
 |:--|:--|
@@ -75,7 +83,7 @@ The status bar starts with the selected item's filesystem type and shows Git inf
 | `s` | Open shell in the same window |
 | `Ctrl-s`| Open shell in the root directory |
 | `i` | Preview file information |
-| `o` | Open file using `xdg-open` |
+| `o` | Open file using the configured program |
 | `r` | Rename file or selected files |
 | `T`| Trash files |
 | `/` | Search the current file list |

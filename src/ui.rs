@@ -2,21 +2,13 @@ use std::ops::Range;
 use std::path::Path;
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Padding};
+use ratatui::widgets::{Block, BorderType, Clear, Padding};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-pub const BASE: Style = Style::new().fg(Color::Reset).bg(Color::Reset);
-pub const HIGHLIGHT: Style = Style::new().bg(Color::Rgb(39, 42, 45));
-pub const MUTED: Style = Style::new().fg(Color::Rgb(167, 172, 179));
-pub const ACCENT: Style = Style::new().fg(Color::Rgb(155, 237, 253));
-pub const WARNING: Style = Style::new().fg(Color::Rgb(252, 221, 125));
-pub const ERROR: Style = Style::new().fg(Color::Rgb(252, 125, 125));
-pub const GUIDE: Style = Style::new().fg(Color::Rgb(53, 57, 62));
-const BORDER: Style = Style::new().fg(Color::Rgb(101, 108, 118));
-const ACTIVE: Style = Style::new().fg(Color::Blue);
+use crate::config::{Config, Tui};
 
 pub fn clean(text: &str) -> String {
     text.replace(char::is_control, " ")
@@ -56,10 +48,12 @@ pub struct Areas {
     pub modal: Rect,
 }
 
-pub fn layout(area: Rect) -> Areas {
+pub fn layout(area: Rect, tui: &Tui) -> Areas {
     let [body, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
-    let tree = window().padding(Padding::horizontal(1)).inner(body);
-    let inner = window().inner(body);
+    let tree = Block::bordered()
+        .padding(Padding::horizontal(tui.tree_padding.into()))
+        .inner(body);
+    let inner = Block::bordered().inner(body);
     let modal = if inner.height < 4 || inner.width < 12 {
         body
     } else {
@@ -73,11 +67,17 @@ pub fn layout(area: Rect) -> Areas {
     }
 }
 
-pub fn window() -> Block<'static> {
+pub fn window(tui: &Tui) -> Block<'static> {
+    let theme = &tui.theme;
     Block::bordered()
-        .title_style(BASE)
-        .style(BASE)
-        .border_style(BORDER)
+        .border_type(if tui.rounded_borders {
+            BorderType::Rounded
+        } else {
+            BorderType::Plain
+        })
+        .title_style(theme.window_title)
+        .style(theme.background)
+        .border_style(theme.border)
 }
 
 pub struct Popup {
@@ -87,17 +87,27 @@ pub struct Popup {
 }
 
 impl Popup {
-    pub fn new(available: Rect, title: &'static str, columns: usize, rows: usize) -> Self {
+    pub fn new(
+        tui: &Tui,
+        available: Rect,
+        title: &'static str,
+        columns: usize,
+        rows: usize,
+    ) -> Self {
         fn fit(requested: usize, minimum: u16, available: u16) -> u16 {
-            if available < minimum + 2 {
+            if available.saturating_sub(2) < minimum {
                 available
             } else {
                 requested.clamp(minimum as usize, (available - 2) as usize) as u16
             }
         }
 
-        let width = fit(columns.max(title.width()) + 4, 32, available.width);
-        let height = fit(rows + 2, 6, available.height);
+        let width = fit(
+            columns.max(title.width()) + 4,
+            tui.modal_min_width,
+            available.width,
+        );
+        let height = fit(rows + 2, tui.modal_min_height, available.height);
         let area = Rect::new(
             available.x + (available.width - width) / 2,
             available.y + (available.height - height).div_ceil(2),
@@ -107,25 +117,32 @@ impl Popup {
         let inner = if height < 3 || width < 3 {
             area
         } else if usize::from(width) >= columns + 4 {
-            window().padding(Padding::horizontal(1)).inner(area)
+            Block::bordered()
+                .padding(Padding::horizontal(1))
+                .inner(area)
         } else {
-            window().inner(area)
+            Block::bordered().inner(area)
         };
         Self { area, inner, title }
     }
 
-    pub fn draw(&self, frame: &mut Frame) {
+    pub fn draw(&self, frame: &mut Frame, tui: &Tui) {
         frame.render_widget(Clear, self.area);
         if self.inner != self.area {
-            frame.render_widget(window().title(format!(" {} ", self.title)), self.area);
+            frame.render_widget(
+                window(tui)
+                    .style(tui.theme.popup)
+                    .title(format!(" {} ", self.title)),
+                self.area,
+            );
         }
     }
 }
 
-pub fn placeholder(frame: &mut Frame, area: Rect, text: &str) {
+pub fn placeholder(frame: &mut Frame, area: Rect, text: &str, style: Style) {
     if !area.is_empty() {
         let row = Rect::new(area.x, area.y + area.height / 2, area.width, 1);
-        frame.render_widget(Line::styled(text, MUTED).centered(), row);
+        frame.render_widget(Line::styled(text, style).centered(), row);
     }
 }
 
@@ -134,7 +151,9 @@ pub struct Breadcrumbs<'a> {
     pub targets: Vec<(Range<usize>, &'a Path)>,
 }
 
-pub fn breadcrumbs(path: &Path, body: Rect) -> Breadcrumbs<'_> {
+pub fn breadcrumbs<'a>(path: &'a Path, body: Rect, config: &Config) -> Breadcrumbs<'a> {
+    let theme = &config.tui.theme;
+    let separator = config.separator(config.path_line_spacing);
     let width = body.width.saturating_sub(2);
     let margin = usize::from(width > 2);
     let available = usize::from(width) - margin * 2;
@@ -148,7 +167,13 @@ pub fn breadcrumbs(path: &Path, body: Rect) -> Breadcrumbs<'_> {
         } else {
             name
         };
-        let next = used + name.width() + if parts.is_empty() { 0 } else { 3 };
+        let next = used
+            + name.width()
+            + if parts.is_empty() {
+                0
+            } else {
+                separator.width()
+            };
         if !parts.is_empty() && next > available {
             break;
         }
@@ -165,10 +190,14 @@ pub fn breadcrumbs(path: &Path, body: Rect) -> Breadcrumbs<'_> {
     }
     for (i, (dir, name)) in parts.into_iter().rev().enumerate() {
         if i > 0 {
-            line.spans.push(Span::styled(" · ", MUTED));
+            line.spans.push(Span::styled(separator.clone(), theme.tabs));
         }
         let start = usize::from(body.x) + 1 + line.width();
-        let style = if dir == path { ACTIVE } else { MUTED };
+        let style = if dir == path {
+            theme.active_tab
+        } else {
+            theme.tabs
+        };
         targets.push((start..start + name.width(), dir));
         line.spans.push(Span::styled(name, style));
     }

@@ -7,14 +7,15 @@ use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::{CrosstermBackend, TestBackend};
 use ratatui::layout::Rect;
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier};
 use ratatui::widgets::List;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 
 use crate::application::Application;
 use crate::commands::Command;
-use crate::config::{Config, DEFAULT_CONFIG};
+use crate::config::Config;
 use crate::files::File;
+use crate::keys::{Command as Edit, Main, Popup};
 use crate::ui;
 
 fn with_application(test: impl FnOnce(&mut Application<'_>) -> Result<()>) -> Result<()> {
@@ -40,7 +41,7 @@ fn with_application(test: impl FnOnce(&mut Application<'_>) -> Result<()>) -> Re
             })
             .collect(),
     };
-    let config: Config = toml::from_str(DEFAULT_CONFIG)?;
+    let config = Config::parse("", &[])?;
     let (sender, _receiver) = mpsc::channel();
     test(&mut Application::new(&mut terminal, config, root, sender))
 }
@@ -137,6 +138,7 @@ fn command_actions_share_prompts() -> Result<()> {
 
 #[test]
 fn breadcrumbs_preserve_the_active_directory() -> Result<()> {
+    let config = Config::parse("", &[])?;
     let path = PathBuf::from("/home/admin/Documents");
     for (width, title) in [
         (80, " home · admin · Documents "),
@@ -144,12 +146,14 @@ fn breadcrumbs_preserve_the_active_directory() -> Result<()> {
         (10, " …ments "),
     ] {
         let mut terminal = Terminal::new(TestBackend::new(width, 6))?;
-        let areas = ui::layout(terminal.get_frame().area());
-        let header = ui::breadcrumbs(&path, areas.body);
+        let areas = ui::layout(terminal.get_frame().area(), &config.tui);
+        let header = ui::breadcrumbs(&path, areas.body, &config);
         assert_eq!(header.line.to_string(), title);
         assert_eq!(areas.tree, Rect::new(2, 1, width - 4, 3));
         assert_eq!(areas.status, Rect::new(0, 5, width, 1));
-        terminal.draw(|frame| frame.render_widget(ui::window().title(header.line), areas.body))?;
+        terminal.draw(|frame| {
+            frame.render_widget(ui::window(&config.tui).title(header.line), areas.body)
+        })?;
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(0, 0)].symbol(), "┌");
         assert_eq!(buffer[(width - 1, 4)].symbol(), "┘");
@@ -161,9 +165,130 @@ fn breadcrumbs_preserve_the_active_directory() -> Result<()> {
         if width == 80 {
             assert_eq!(header.targets[1], (9..14, path.parent().unwrap()));
             assert_eq!(buffer[(9, 0)].symbol(), "a");
-            assert_eq!(Some(buffer[(2, 0)].fg), ui::MUTED.fg);
-            assert_eq!(Some(buffer[(9, 0)].fg), ui::MUTED.fg);
+            assert_eq!(Some(buffer[(2, 0)].fg), config.tui.theme.tabs.fg);
+            assert_eq!(Some(buffer[(9, 0)].fg), config.tui.theme.tabs.fg);
         }
     }
     Ok(())
+}
+
+#[test]
+fn config_drives_tree_and_status() -> Result<()> {
+    with_application(|app| {
+        app.configuration = Config::parse(
+            r##"
+indent_first_level = true
+indent_guide = "|"
+indent_spaces = 2
+selection_symbol = "*"
+info = []
+[status]
+left = ["item"]
+center = ["type"]
+right = ["marked"]
+[tui.theme]
+"file.source" = { fg = "custom", modifiers = ["bold"] }
+[tui.theme.palette]
+custom = "#123456"
+[[files]]
+extensions = ["RS"]
+style = "source"
+"##,
+            &[],
+        )?;
+        app.marked.insert(app.files.descendants[0].path.clone());
+        let mut terminal = Terminal::new(TestBackend::new(60, 2))?;
+        let items = app.item_list(60)?;
+        terminal.draw(|frame| {
+            frame.render_widget(List::new(items), Rect::new(0, 0, 60, 1));
+            frame.render_widget(app.statusbar(60), Rect::new(0, 1, 60, 1));
+        })?;
+        let buffer = terminal.backend().buffer();
+        let row: String = buffer.content[..60]
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(row.starts_with("| file-00"));
+        assert!(row.trim_end().ends_with(" *"));
+        assert_eq!(buffer[(2, 0)].fg, Color::Rgb(0x12, 0x34, 0x56));
+        assert!(buffer[(2, 0)].modifier.contains(Modifier::BOLD));
+        let status: String = buffer.content[60..]
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(status.starts_with(" item: 1/40"));
+        assert_eq!(status.find("type: file"), Some(25));
+        assert!(status.ends_with("marked: 1 "));
+        Ok(())
+    })
+}
+
+#[test]
+fn shortcuts_follow_merged_config() -> Result<()> {
+    let mut config = Config::parse(
+        r#"
+[tui.keys.main]
+top = ["t t", "Home"]
+down = ["m", "Down"]
+[tui.keys.command]
+accept = "Ctrl-g"
+[tui.keys.popup]
+cancel = "p"
+"#,
+        &["tui.keys.main.hotkeys='Alt-/'".into()],
+    )?;
+    let keys = &mut config.tui.keys;
+    let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    assert_eq!(keys.main(key('k')), None);
+    assert_eq!(keys.main(key('m')), Some(Main::Down));
+    assert_eq!(keys.main(key('t')), None);
+    assert_eq!(keys.main(key('t')), Some(Main::Top));
+    assert_eq!(
+        keys.main(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT)),
+        Some(Main::Hotkeys)
+    );
+    assert!(keys
+        .labels
+        .iter()
+        .any(|(key, name)| key == "m, Down" && *name == "Move down"));
+    assert_eq!(keys.popup.resolve(key('p')), Some(Popup::Cancel));
+    assert_eq!(
+        keys.command
+            .resolve(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)),
+        Some(Edit::Accept)
+    );
+    Ok(())
+}
+
+#[test]
+fn overrides_apply_in_order() -> Result<()> {
+    let config = Config::parse(
+        "",
+        &[
+            "show_hidden=true".into(),
+            "tui.tree_padding=2".into(),
+            "tui.tree_padding=3".into(),
+        ],
+    )?;
+    assert!(config.show_hidden);
+    assert_eq!(config.tui.tree_padding, 3);
+    assert!(Config::parse("", &["show_hidden=true\nmouse=false".into()]).is_err());
+    Ok(())
+}
+
+#[test]
+fn invalid_settings_fail_before_startup() {
+    for invalid in [
+        "tui.keys.main.down = 'q'",
+        "tui.keys.main.up = 'g'",
+        "tui.keys.command.accept = 'a'",
+        "tui.theme.'ui.background'.fg = 'missing'",
+        "tui.theme.palette.accent = 'not-a-color'",
+        "files = [{ extensions = ['rs'], style = 'missing' }]",
+        "status.left = ['invalid']",
+        "programs.open = []",
+        "tui.message_seconds = 0",
+    ] {
+        assert!(Config::parse(invalid, &[]).is_err(), "{invalid}");
+    }
 }

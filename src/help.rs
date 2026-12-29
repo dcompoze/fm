@@ -1,61 +1,13 @@
-use crate::ui;
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use crate::{
+    config::Tui,
+    keys::{Keys, Popup},
+    ui,
+};
+use crossterm::event::{Event, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-
-const HOTKEYS: &[(&str, &str)] = &[
-    ("l, Up", "Move up"),
-    ("k, Down", "Move down"),
-    ("j", "Parent directory"),
-    (";", "Enter directory"),
-    ("Left", "Collapse directory"),
-    ("Right", "Expand directory"),
-    ("x", "Toggle expansion"),
-    ("g g", "First item"),
-    ("g e", "Last item"),
-    ("/", "Search current list"),
-    ("f", "Find all files"),
-    ("o", "Open"),
-    ("i", "Preview"),
-    ("Space", "Mark item"),
-    ("n", "New file"),
-    ("Shift+n", "New directory"),
-    ("r", "Rename"),
-    ("y", "Copy"),
-    ("c", "Cut"),
-    ("p", "Paste"),
-    ("Ctrl+p", "Paste in root directory"),
-    ("Shift+c", "Clear marks and clipboard"),
-    ("Shift+t", "Trash"),
-    ("e", "Edit"),
-    ("Shift+e", "Edit in window"),
-    ("Ctrl+e", "Edit in terminal"),
-    ("s", "Shell"),
-    ("Shift+s", "Shell in window"),
-    ("Ctrl+s", "Shell in root directory"),
-    ("Shift+v", "VS Code"),
-    ("Ctrl+v", "VS Code in root directory"),
-    ("Shift+f", "File manager"),
-    ("Shift+i", "Image viewer"),
-    ("Shift+d", "Drag and drop"),
-    ("Shift+l", "Git log"),
-    ("Shift+z", "Toggle hidden files"),
-    ("Ctrl+r", "Refresh"),
-    (":", "Commands"),
-    ("h", "Confirm file chooser"),
-    ("q", "Quit"),
-    ("Shift+q", "Quit and change directory"),
-    ("?", "Show hotkeys"),
-    ("Tab", "Complete command"),
-    ("Down", "Next command suggestion"),
-    ("S-Tab, Up", "Previous command suggestion"),
-    ("Left, Right", "Move input cursor"),
-    ("Enter", "Run selected command"),
-    ("Ctrl+u", "Clear command input"),
-    ("Esc", "Close popup"),
-];
 
 #[derive(Default)]
 pub struct Help {
@@ -69,35 +21,28 @@ impl Help {
         self.offset = 0;
     }
 
-    pub fn handle_event(&mut self, event: Event) {
-        match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if matches!(key.modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
-                    match key.code {
-                        KeyCode::Esc | KeyCode::Char('?') => self.visible = false,
-                        KeyCode::Down | KeyCode::Char('k') => self.scroll_down(),
-                        KeyCode::Up | KeyCode::Char('l') => {
-                            self.offset = self.offset.saturating_sub(1);
-                        }
-                        _ => {}
-                    }
-                }
-            }
+    pub fn handle_event(&mut self, event: Event, keys: &Keys) {
+        let action = match event {
+            Event::Key(key) => keys.popup.resolve(key),
             Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollDown => self.scroll_down(),
-                MouseEventKind::ScrollUp => self.offset = self.offset.saturating_sub(1),
-                _ => {}
+                MouseEventKind::ScrollDown => Some(Popup::Down),
+                MouseEventKind::ScrollUp => Some(Popup::Up),
+                _ => None,
             },
-            _ => {}
+            _ => None,
+        };
+        match action {
+            Some(Popup::Cancel) => self.visible = false,
+            Some(Popup::Down) => self.offset = (self.offset + 1).min(keys.labels.len()),
+            Some(Popup::Up) => self.offset = self.offset.saturating_sub(1),
+            None => {}
         }
     }
 
-    fn scroll_down(&mut self) {
-        self.offset = (self.offset + 1).min(HOTKEYS.len());
-    }
-
-    pub fn render(&mut self, frame: &mut Frame<'_>, size: Rect) {
-        let (key_width, description_width) = ui::column_widths(HOTKEYS.iter().copied());
+    pub fn render(&mut self, frame: &mut Frame<'_>, size: Rect, tui: &Tui) {
+        let labels = &tui.keys.labels;
+        let (key_width, description_width) =
+            ui::column_widths(labels.iter().map(|(key, text)| (key.as_str(), *text)));
         let column_width = key_width + ui::COLUMN_GAP + description_width;
         let double = column_width * 2 + ui::COLUMN_GAP;
         let (columns, width) = if usize::from(size.width) >= double + 4 {
@@ -105,22 +50,29 @@ impl Help {
         } else {
             (1, column_width)
         };
-        let rows = HOTKEYS.len().div_ceil(columns);
-        let popup = ui::Popup::new(size, "Hotkeys", width, rows);
-        popup.draw(frame);
+        let rows = labels.len().div_ceil(columns);
+        let popup = ui::Popup::new(tui, size, "Hotkeys", width, rows);
+        popup.draw(frame, tui);
         let inner = popup.inner;
         let visible_rows = inner.height as usize;
         self.offset = self.offset.min(rows.saturating_sub(visible_rows));
         let gap = ui::COLUMN_GAP as u16;
         let column_width = (inner.width.saturating_add(gap) / columns as u16).saturating_sub(gap);
-        let label_width = key_width.min(column_width as usize / 2);
+        let label_width = if (inner.width as usize) < width {
+            key_width.min(column_width as usize / 2)
+        } else {
+            key_width
+        };
         for column in 0..columns {
             let lines: Vec<Line> = (self.offset..rows)
                 .take(visible_rows)
-                .filter_map(|row| HOTKEYS.get(column * rows + row))
+                .filter_map(|row| labels.get(column * rows + row))
                 .map(|(keys, action)| {
                     Line::from(vec![
-                        Span::styled(format!("{keys:<label_width$.label_width$}"), ui::ACCENT),
+                        Span::styled(
+                            format!("{keys:<label_width$.label_width$}"),
+                            tui.theme.focus,
+                        ),
                         Span::raw(" ".repeat(ui::COLUMN_GAP)),
                         Span::raw(*action),
                     ])
@@ -139,40 +91,48 @@ impl Help {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::Config;
     use anyhow::Result;
-    use crossterm::event::KeyEvent;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
     use super::*;
 
     #[test]
-    fn popup_handles_keys() {
+    fn popup_handles_keys() -> Result<()> {
+        let keys = Config::parse("", &[])?.tui.keys;
         let mut help = Help::default();
         help.open();
         for code in [KeyCode::Char('q'), KeyCode::Char('f'), KeyCode::Char('k')] {
-            help.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+            help.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)), &keys);
         }
         assert!(help.visible);
         assert_eq!(help.offset, 1);
-        help.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        help.handle_event(
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            &keys,
+        );
         assert!(!help.visible);
         help.open();
         assert_eq!(help.offset, 0);
-        help.handle_event(Event::Key(KeyEvent::new(
-            KeyCode::Char('?'),
-            KeyModifiers::SHIFT,
-        )));
+        help.handle_event(
+            Event::Key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT)),
+            &keys,
+        );
         assert!(!help.visible);
+        Ok(())
     }
 
     #[test]
     fn popup_fits_resized_terminal() -> Result<()> {
+        let tui = Config::parse("", &[])?.tui;
         let mut help = Help::default();
         for (width, height) in [(120, 40), (80, 24), (30, 10), (1, 1), (0, 0)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height))?;
-            help.offset = HOTKEYS.len();
-            terminal.draw(|frame| help.render(frame, ui::layout(frame.area()).modal))?;
+            help.offset = tui.keys.labels.len();
+            terminal
+                .draw(|frame| help.render(frame, ui::layout(frame.area(), &tui).modal, &tui))?;
             if width == 120 {
                 let buffer = terminal.backend().buffer();
                 let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();

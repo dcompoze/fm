@@ -26,100 +26,29 @@ use fm::clipboard::{
 use log::{error, info};
 use prost::Message;
 use ratatui::backend::CrosstermBackend;
-use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState};
 use ratatui::Terminal;
 use unicode_width::UnicodeWidthStr;
 
 use crate::commands::{Command, Commands};
+use crate::config::{Info, Program};
 use crate::help::Help;
 use crate::status::{Level, Notice, Repository};
 use crate::{proto, ui, Config, File};
 
-/// File type for styling purposes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileType {
-    Symlink,
-    Video,
-    Audio,
-    Image,
-    Archive,
-    Document,
-    Directory,
-    GitModule,
-    Executable,
-    Regular,
-}
-
-impl FileType {
-    /// Determine the file type from a File struct.
-    pub fn from_file(file: &File, git_modules: &HashSet<PathBuf>) -> Self {
-        if file.metadata_extra.is_symlink() {
-            FileType::Symlink
-        } else if file.is_video() {
-            FileType::Video
-        } else if file.is_audio() {
-            FileType::Audio
-        } else if file.is_image() {
-            FileType::Image
-        } else if file.is_archive() {
-            FileType::Archive
-        } else if file.is_document() {
-            FileType::Document
-        } else if file.metadata.is_dir() {
-            if git_modules.contains(&file.path) {
-                FileType::GitModule
-            } else {
-                FileType::Directory
-            }
-        } else if file.is_executable() {
-            FileType::Executable
-        } else {
-            FileType::Regular
+impl Program {
+    fn run(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<()> {
+        let status = self
+            .command()
+            .args(args)
+            .status()
+            .map_err(|error| anyhow!("{}: {error}", self.name))?;
+        if !status.success() {
+            return Err(anyhow!("{}: {status}", self.name));
         }
+        Ok(())
     }
-
-    /// Get the color for this file type.
-    pub fn color(&self) -> Color {
-        match self {
-            FileType::Symlink => Color::Cyan,
-            FileType::Video => Color::Magenta,
-            FileType::Audio => Color::Cyan,
-            FileType::Image => Color::Magenta,
-            FileType::Archive => Color::Red,
-            FileType::Document => Color::White,
-            FileType::Directory => Color::Blue,
-            FileType::GitModule => Color::Cyan,
-            FileType::Executable => Color::Green,
-            FileType::Regular => Color::Reset,
-        }
-    }
-}
-
-/// Run an external command and wait for it to complete.
-/// Returns Ok(()) on success, or an error with details on failure.
-fn run_command(command: &str, args: &[&OsStr]) -> Result<()> {
-    let status = process::Command::new(command)
-        .args(args)
-        .status()
-        .map_err(|error| anyhow!("{command}: {error}"))?;
-    if !status.success() {
-        return Err(anyhow!("{command}: {status}"));
-    }
-    Ok(())
-}
-
-/// Run an external command with string arguments.
-fn run_command_with_strings(command: &str, args: &[&str]) -> Result<()> {
-    let os_args: Vec<&OsStr> = args.iter().map(|s| OsStr::new(*s)).collect();
-    run_command(command, &os_args)
-}
-
-/// Run an external command with PathBuf arguments.
-fn run_command_with_paths(command: &str, args: &[PathBuf]) -> Result<()> {
-    let os_args: Vec<&OsStr> = args.iter().map(|p| p.as_os_str()).collect();
-    run_command(command, &os_args)
 }
 
 type CrossTerminal = Terminal<CrosstermBackend<io::Stdout>>;
@@ -266,107 +195,91 @@ impl<'a> Application<'a> {
 
     pub fn draw(&mut self) -> Result<(), Error> {
         self.terminal.autoresize()?;
-        let areas = ui::layout(self.terminal.get_frame().area());
+        let areas = ui::layout(self.terminal.get_frame().area(), &self.configuration.tui);
         let files = self.item_list(usize::from(areas.tree.width))?;
-        let title = ui::breadcrumbs(&self.files.path, areas.body).line;
+        let title = ui::breadcrumbs(&self.files.path, areas.body, &self.configuration).line;
         let status = self.statusbar(usize::from(areas.status.width));
+        let tui = &self.configuration.tui;
         self.terminal.draw(|frame| {
-            frame.render_widget(ui::window().title(title), areas.body);
+            frame.render_widget(ui::window(tui).title(title), areas.body);
             frame.render_widget(status, areas.status);
             if files.is_empty() {
-                ui::placeholder(frame, areas.tree, "Empty directory");
+                ui::placeholder(frame, areas.tree, "Empty directory", tui.theme.hint);
             } else {
                 let list = List::new(files)
-                    .style(ui::BASE)
-                    .highlight_style(ui::HIGHLIGHT);
+                    .style(tui.theme.background)
+                    .highlight_style(tui.theme.highlight);
                 frame.render_stateful_widget(list, areas.tree, &mut self.list_state);
             }
             if self.commands.visible {
-                self.commands.render(frame, areas.modal);
+                self.commands.render(frame, areas.modal, tui);
             }
             if self.help.visible {
-                self.help.render(frame, areas.modal);
+                self.help.render(frame, areas.modal, tui);
             }
         })?;
         Ok(())
     }
 
-    pub fn item_list(&self, frame_width: usize) -> Result<Vec<ListItem<'a>>> {
-        self.item_file(0, frame_width, &self.files)
-    }
-
-    fn item_file(
-        &self,
-        indent: usize,
-        frame_width: usize,
-        file: &File,
-    ) -> Result<Vec<ListItem<'a>>> {
-        let mut items: Vec<ListItem> = Vec::new();
-        if !file.descendants.is_empty() {
-            for descendant in &file.descendants {
-                let mut mark_span = Span::styled(" ", Style::default());
-                if self.cut.contains(&descendant.path) {
-                    mark_span = Span::styled("•", Style::default().fg(Color::Red));
-                } else if self.copied.contains(&descendant.path) {
-                    mark_span = Span::styled("•", Style::default().fg(Color::Yellow));
-                } else if self.marked.contains(&descendant.path) {
-                    mark_span = Span::styled("•", Style::default().fg(Color::Magenta));
-                }
-                let guide_span = Span::styled("│", ui::GUIDE);
-                let separator_span = Span::raw(" ");
-                let mut indent_span = Line::from(vec![]);
-                //let mut indent_span = Line::from(vec![guide_span.clone(), mark_span.clone(),
-                // separator_span.clone()]);
-                for _ in 0..indent {
-                    let final_span = indent_span.clone();
-                    indent_span = Line::from(vec![
-                        guide_span.clone(),
-                        separator_span.clone(),
-                        separator_span.clone(),
-                    ]);
-                    indent_span.spans.extend(final_span.spans);
-                }
-                let mut count_span = descendant.info_count()?;
-                let item_name = descendant
-                    .path
-                    .file_name()
-                    .ok_or(anyhow!("invalid path"))?
-                    .to_string_lossy();
-
-                let color = FileType::from_file(descendant, &self.status.modules).color();
-                let item_text = ui::clean(&item_name);
-                let item_pad_width = frame_width.saturating_sub(
-                    item_text.width()
-                        + indent_span.width()
-                        + separator_span.width()
-                        + mark_span.width()
-                        + separator_span.width()
-                        + count_span.width(),
-                );
-                let item_pad_span = Span::raw(format!("{:<item_pad_width$}", " "));
-
-                count_span.style = Style::default().fg(color);
-                let item_span = if color == Color::Reset {
-                    Span::raw(item_text)
-                } else {
-                    Span::styled(item_text, Style::default().fg(color))
-                };
-                let list_item = Line::from(vec![
-                    item_span,
-                    separator_span.clone(),
-                    mark_span,
-                    item_pad_span,
-                    separator_span.clone(),
-                    count_span,
-                ]);
-                indent_span.spans.extend(list_item.spans);
-                items.push(ListItem::new(indent_span));
-                if !descendant.descendants.is_empty() {
-                    let mut descendant_items =
-                        self.item_file(indent + 1, frame_width, descendant)?;
-                    items.append(&mut descendant_items);
-                }
+    pub fn item_list(&self, width: usize) -> Result<Vec<ListItem<'a>>> {
+        let config = &self.configuration;
+        let theme = &config.tui.theme;
+        let step = usize::from(config.indent_spaces);
+        let guide = if step == 0 {
+            String::new()
+        } else {
+            format!(
+                "{}{}",
+                config.indent_guide,
+                " ".repeat(step - config.indent_guide.width())
+            )
+        };
+        let mut items = Vec::new();
+        let mut stack = self
+            .files
+            .descendants
+            .iter()
+            .rev()
+            .map(|file| (file, usize::from(config.indent_first_level)))
+            .collect::<Vec<_>>();
+        while let Some((file, depth)) = stack.pop() {
+            stack.extend(
+                file.descendants
+                    .iter()
+                    .rev()
+                    .map(|child| (child, depth + 1)),
+            );
+            let marker = if self.cut.contains(&file.path) {
+                Some(theme.cut)
+            } else if self.copied.contains(&file.path) {
+                Some(theme.copied)
+            } else if self.marked.contains(&file.path) {
+                Some(theme.selection)
+            } else {
+                None
+            };
+            let style = config.file_style(file, &self.status.modules);
+            let name = file
+                .path
+                .file_name()
+                .ok_or_else(|| anyhow!("invalid path"))?;
+            let mut line = Line::from(vec![
+                Span::styled(guide.repeat(depth.min(width)), theme.guide),
+                Span::styled(ui::clean(&name.to_string_lossy()), style),
+            ]);
+            if let Some(marker) = marker {
+                line.spans.push(Span::raw(" "));
+                line.spans
+                    .push(Span::styled(config.selection_symbol.clone(), marker));
             }
+            if config.info.contains(&Info::Size) {
+                let mut count = file.info_count()?;
+                count.style = style;
+                let padding = width.saturating_sub(line.width() + count.width()).max(1);
+                line.spans.push(Span::raw(" ".repeat(padding)));
+                line.spans.push(count);
+            }
+            items.push(ListItem::new(line));
         }
         Ok(items)
     }
@@ -388,7 +301,7 @@ impl<'a> Application<'a> {
     }
 
     pub fn mouse(&mut self, mouse: MouseEvent) {
-        let areas = ui::layout(self.terminal.get_frame().area());
+        let areas = ui::layout(self.terminal.get_frame().area(), &self.configuration.tui);
         let body = areas.body;
         if mouse.row == body.y
             && body.height > 0
@@ -397,7 +310,7 @@ impl<'a> Application<'a> {
         {
             match mouse.kind {
                 MouseEventKind::Down(Left) => {
-                    let header = ui::breadcrumbs(&self.files.path, body);
+                    let header = ui::breadcrumbs(&self.files.path, body, &self.configuration);
                     if let Some((_, path)) = header
                         .targets
                         .into_iter()
@@ -621,26 +534,28 @@ impl<'a> Application<'a> {
         }
     }
 
-    /// Create a new item (file or directory) with the given command.
-    fn create_item(&mut self, command: &str, name: String) {
-        let target_dir = self.get_target_directory();
-        if let Err(e) = run_command_with_paths(command, &[target_dir, name.into()]) {
-            let message = if command == "fm-new-dir" {
-                "Directory creation failed."
-            } else {
-                "File creation failed."
-            };
-            self.failure(message, e);
+    pub fn new_dir(&mut self, name: String) {
+        if let Err(e) = self
+            .configuration
+            .programs
+            .new_dir
+            .run([self.get_target_directory(), name.into()])
+        {
+            self.failure("Directory creation failed.", e);
         }
         self.refresh();
     }
 
-    pub fn new_dir(&mut self, name: String) {
-        self.create_item("fm-new-dir", name);
-    }
-
     pub fn new_file(&mut self, name: String) {
-        self.create_item("fm-new-file", name);
+        if let Err(e) = self
+            .configuration
+            .programs
+            .new_file
+            .run([self.get_target_directory(), name.into()])
+        {
+            self.failure("File creation failed.", e);
+        }
+        self.refresh();
     }
 
     pub fn copy(&mut self) {
@@ -833,47 +748,35 @@ impl<'a> Application<'a> {
     }
 
     pub fn cmd_shell(&mut self, command: String) {
-        let mut shell = self.configuration.shell.iter();
-        let mut cmd = if let Some(program) = shell.next() {
-            let mut cmd = process::Command::new(program);
-            cmd.args(shell);
-            cmd
-        } else {
-            let mut cmd = process::Command::new("sh");
-            cmd.arg("-c");
-            cmd
-        };
-        match cmd.arg(command).status() {
-            Ok(status) if status.success() => {}
-            Ok(status) => self.failure("The shell command failed.", status),
-            Err(error) => self.failure("The shell command failed.", error),
+        if let Err(error) = self.configuration.shell.run([command]) {
+            self.failure("The shell command failed.", error);
         }
         self.refresh();
     }
 
     pub fn cmd_path(&mut self) {
         if let Some(selected) = self.selected() {
-            if let Err(e) = run_command_with_paths("fm-cmd-path", &[selected.path]) {
+            if let Err(e) = self.configuration.programs.path.run([selected.path]) {
                 self.failure("The path could not be copied.", e);
             }
         }
     }
 
     /// Run a command with the target directory as argument.
-    fn run_with_target_dir(&mut self, command: &str) {
+    fn run_with_target_dir(&mut self, command: Program) {
         let target = self.get_target_directory();
-        if let Err(e) = run_command_with_paths(command, &[target]) {
+        if let Err(e) = command.run([target]) {
             self.failure("The file operation failed.", e);
         }
         self.refresh();
     }
 
     pub fn cmd_mv(&mut self) {
-        self.run_with_target_dir("fm-cmd-mv");
+        self.run_with_target_dir(self.configuration.programs.move_to.clone());
     }
 
     pub fn cmd_cp(&mut self) {
-        self.run_with_target_dir("fm-cmd-cp");
+        self.run_with_target_dir(self.configuration.programs.copy_to.clone());
     }
 
     /// Get the paste destination directory.
@@ -893,14 +796,11 @@ impl<'a> Application<'a> {
     ) -> HashSet<PathBuf> {
         let mut failed = HashSet::new();
         for path in files.iter() {
-            if let Err(e) = run_command_with_strings(
-                "fm-paste",
-                &[
-                    operation,
-                    &path.to_string_lossy(),
-                    &destination.to_string_lossy(),
-                ],
-            ) {
+            if let Err(e) = self.configuration.programs.paste.run([
+                OsStr::new(operation),
+                path.as_os_str(),
+                destination.as_os_str(),
+            ]) {
                 error!("Paste operation failed: {}", e);
                 failed.insert(path.clone());
             }
@@ -962,10 +862,6 @@ impl<'a> Application<'a> {
         self.refresh();
     }
 
-    pub fn clear(&self) {
-        // Clear the output buffer.
-    }
-
     pub fn clear_files(&mut self) {
         let server_available = match self.synchronize() {
             Ok(()) => true,
@@ -986,7 +882,7 @@ impl<'a> Application<'a> {
         }
     }
 
-    fn foreground(&mut self, program: &str, args: &[&OsStr]) -> Result<()> {
+    fn foreground(&mut self, program: Program, args: &[&OsStr]) -> Result<()> {
         disable_raw_mode()?;
         let terminal = self.terminal.backend_mut();
         let result = execute!(
@@ -996,7 +892,7 @@ impl<'a> Application<'a> {
             LeaveAlternateScreen
         )
         .map_err(Error::from)
-        .and_then(|_| run_command(program, args));
+        .and_then(|_| program.run(args));
         enable_raw_mode()?;
         execute!(terminal, EnterAlternateScreen, cursor::Hide)?;
         if self.configuration.mouse {
@@ -1007,13 +903,14 @@ impl<'a> Application<'a> {
         result
     }
 
-    fn interactive(&mut self, program: &str, args: &[&OsStr]) {
+    fn interactive(&mut self, program: Program, args: &[&OsStr]) {
         if let Err(error) = self.foreground(program, args) {
             self.failure("The action failed.", error);
         }
     }
 
-    fn launch(&mut self, program: &str, arg: Option<&OsStr>) {
+    fn launch(&mut self, command: Program, arg: Option<&OsStr>) {
+        let program = &command.name;
         let path = env::var_os("PATH").unwrap_or_default();
         let executable = env::split_paths(&path)
             .map(|dir| dir.join(program))
@@ -1028,6 +925,7 @@ impl<'a> Application<'a> {
         match process::Command::new("setsid")
             .arg("--fork")
             .arg(executable)
+            .args(command.args)
             .args(arg)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1062,7 +960,7 @@ impl<'a> Application<'a> {
 
     pub fn trash(&mut self) {
         if let Some(paths) = self.selection_argument() {
-            if let Err(error) = run_command_with_strings("fm-trash", &[&paths]) {
+            if let Err(error) = self.configuration.programs.trash.run([paths]) {
                 self.failure("The items could not be moved to the trash.", error);
             }
             self.refresh();
@@ -1071,64 +969,88 @@ impl<'a> Application<'a> {
 
     pub fn preview(&mut self) {
         if let Some(file) = self.selected() {
-            self.interactive("fm-preview", &[file.path.as_os_str()]);
+            self.interactive(
+                self.configuration.programs.preview.clone(),
+                &[file.path.as_os_str()],
+            );
         }
     }
 
     pub fn open(&mut self) {
         if let Some(file) = self.selected() {
-            self.launch("fm-open", Some(file.path.as_os_str()));
+            self.launch(
+                self.configuration.programs.open.clone(),
+                Some(file.path.as_os_str()),
+            );
         }
     }
 
     pub fn rename(&mut self) {
         if let Some(paths) = self.selection_argument() {
-            self.interactive("fm-rename", &[OsStr::new(&paths)]);
+            self.interactive(
+                self.configuration.programs.rename.clone(),
+                &[OsStr::new(&paths)],
+            );
             self.refresh();
         }
     }
 
     pub fn edit(&mut self) {
         if let Some(file) = self.selected() {
-            self.interactive("vim", &[file.path.as_os_str()]);
+            self.interactive(
+                self.configuration.programs.edit.clone(),
+                &[file.path.as_os_str()],
+            );
             self.refresh();
         }
     }
 
     pub fn editnox(&mut self) {
         if let Some(file) = self.selected() {
-            self.launch("window-edit-no", Some(file.path.as_os_str()));
+            self.launch(
+                self.configuration.programs.edit_terminal.clone(),
+                Some(file.path.as_os_str()),
+            );
         }
     }
 
     pub fn editx(&mut self) {
         if let Some(file) = self.selected() {
-            self.launch("window-edit", Some(file.path.as_os_str()));
+            self.launch(
+                self.configuration.programs.edit_window.clone(),
+                Some(file.path.as_os_str()),
+            );
         }
     }
 
     pub fn file_manager(&mut self) {
         self.launch(
-            "directory.default",
+            self.configuration.programs.file_manager.clone(),
             Some(self.get_target_directory().as_os_str()),
         );
     }
 
     pub fn shell(&mut self) {
-        self.interactive("fm-shell", &[]);
+        self.interactive(self.configuration.programs.shell.clone(), &[]);
         self.refresh();
     }
 
     pub fn shellx(&mut self) {
-        self.launch("fm-shellx", Some(self.get_target_directory().as_os_str()));
+        self.launch(
+            self.configuration.programs.shell_window.clone(),
+            Some(self.get_target_directory().as_os_str()),
+        );
     }
 
     pub fn shellx_root(&mut self) {
-        self.launch("fm-shellx", Some(self.files.path.clone().as_os_str()));
+        self.launch(
+            self.configuration.programs.shell_window.clone(),
+            Some(self.files.path.clone().as_os_str()),
+        );
     }
 
     pub fn images(&mut self) {
-        self.launch("fm-images", None);
+        self.launch(self.configuration.programs.images.clone(), None);
     }
 
     pub fn search(&mut self, input: String) {
@@ -1152,14 +1074,20 @@ impl<'a> Application<'a> {
 
     pub fn search_all(&mut self) -> Result<(), Error> {
         let root = self.files.path.clone();
-        self.foreground("fm-search-all", &[root.as_os_str()])?;
+        self.foreground(
+            self.configuration.programs.find.clone(),
+            &[root.as_os_str()],
+        )?;
         let contents = fs::read_to_string("/tmp/fm-search-all")?;
         if !contents.is_empty() {
             let path = PathBuf::from(contents);
             if path.is_dir() {
                 self.jump_root(path);
             } else {
-                self.launch("window-edit", Some(path.as_os_str()));
+                self.launch(
+                    self.configuration.programs.edit_window.clone(),
+                    Some(path.as_os_str()),
+                );
             }
         }
         Ok(())
@@ -1167,26 +1095,38 @@ impl<'a> Application<'a> {
 
     pub fn vscode(&mut self) {
         if let Some(file) = self.selected() {
-            self.launch("vscode.default", Some(file.path.as_os_str()));
+            self.launch(
+                self.configuration.programs.vscode.clone(),
+                Some(file.path.as_os_str()),
+            );
         }
     }
 
     pub fn vscode_root(&mut self) {
-        self.launch("vscode.default", Some(self.files.path.clone().as_os_str()));
+        self.launch(
+            self.configuration.programs.vscode.clone(),
+            Some(self.files.path.clone().as_os_str()),
+        );
     }
 
     pub fn drag_and_drop(&mut self) {
         if self.marked.is_empty() {
             if let Some(file) = self.selected() {
-                self.launch("fm-drag-and-drop", Some(file.path.as_os_str()));
+                self.launch(
+                    self.configuration.programs.drag.clone(),
+                    Some(file.path.as_os_str()),
+                );
             }
         } else if let Some(paths) = self.selection_argument() {
-            self.launch("fm-drag-and-drop", Some(OsStr::new(&paths)));
+            self.launch(
+                self.configuration.programs.drag.clone(),
+                Some(OsStr::new(&paths)),
+            );
         }
     }
 
     pub fn git_log(&mut self) {
-        self.interactive("fm-git-log", &[]);
+        self.interactive(self.configuration.programs.git_log.clone(), &[]);
     }
 
     pub fn read_dir(dir: PathBuf, show_hidden: bool) -> Result<File> {

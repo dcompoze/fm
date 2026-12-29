@@ -10,15 +10,14 @@ use application::Application;
 use clap::{Arg, ArgAction, Command};
 use commands::Command as InputCommand;
 use config::Config;
-use crossterm::event::{
-    EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-};
+use crossterm::event::{EnableMouseCapture, Event, EventStream};
 use crossterm::terminal::{enable_raw_mode, Clear, ClearType, EnterAlternateScreen};
 use crossterm::{cursor, execute};
 use files::File;
 use fm::clipboard::get_socket_path;
 pub(crate) use fm::proto;
 use futures::StreamExt;
+use keys::Main;
 use log::{error, warn};
 use prost::Message;
 use ratatui::backend::CrosstermBackend;
@@ -34,7 +33,9 @@ mod commands;
 mod config;
 pub(crate) mod files;
 mod help;
+mod keys;
 mod status;
+mod theme;
 mod ui;
 
 #[cfg(test)]
@@ -81,12 +82,17 @@ async fn main() -> Result<()> {
                 .required(false),
         )
         .arg(
-            Arg::new("override-config")
-                .long("override-config")
-                .value_name("KEY_VALUE")
-                .help("Override a configuration value e.g. show_hidden=false")
-                .action(ArgAction::Set)
-                .required(false),
+            Arg::new("config")
+                .long("config")
+                .value_name("PATH")
+                .help("Load a TOML configuration file"),
+        )
+        .arg(
+            Arg::new("override")
+                .long("override")
+                .value_name("KEY=VALUE")
+                .help("Override one TOML setting per use (repeatable)")
+                .action(ArgAction::Append),
         )
         .arg(
             Arg::new("dir")
@@ -101,19 +107,27 @@ async fn main() -> Result<()> {
     let home_dir = dirs::home_dir().unwrap_or(format!("/home/{}", user).into());
     let config_dir = dirs::config_dir().unwrap_or(home_dir.join(".config"));
     let data_dir = dirs::data_dir().unwrap_or(home_dir.join(".local/share"));
-    let fm_config_dir = config_dir.join("fm");
     let fm_data_dir = data_dir.join("fm");
-    let fm_config_file = fm_config_dir.join("config.toml");
     let fm_log_file = fm_data_dir.join("log");
-
-    // Create program directories if they don't already exist.
-    fs::create_dir_all(fm_config_dir)?;
+    let config_file = if let Some(path) = cmd.get_one::<String>("config") {
+        path.into()
+    } else {
+        let dir = config_dir.join("fm");
+        let path = dir.join("config.toml");
+        if !path.try_exists()? {
+            fs::create_dir_all(dir)?;
+            fs::write(&path, config::DEFAULT_CONFIG)?;
+        }
+        path
+    };
+    let overrides = cmd
+        .get_many::<String>("override")
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
+    let configuration = Config::load(&config_file, &overrides)?;
     fs::create_dir_all(fm_data_dir)?;
-
-    // Create a default configuration file if necessary.
-    if !fm_config_file.exists() {
-        fs::write(fm_config_file.clone(), config::DEFAULT_CONFIG)?;
-    }
 
     // Set up the file logger.
     let log_file = Box::new(
@@ -132,18 +146,7 @@ async fn main() -> Result<()> {
         env::set_current_dir(dir)?;
     }
 
-    // Get current location and load the configuration.
     let current_dir = env::current_dir()?;
-    let mut configuration = config::read_config(fm_config_file)?;
-    // Override configuration if specified.
-    if let Some(key_vals) = cmd.get_many::<String>("override-config") {
-        key_vals.for_each(|key_val| {
-            if let Some((key, value)) = key_val.split_once('=') {
-                configuration.set_key(key, value);
-            }
-        });
-    }
-    // Construct directory tree from current location.
     let root = Application::read_dir(current_dir, configuration.show_hidden)?;
 
     let mut backend = CrosstermBackend::new(io::stdout());
@@ -178,17 +181,17 @@ async fn main() -> Result<()> {
     let mut event_reader = EventStream::new();
 
     let (updates, mut results) = tokio_mpsc::channel(1);
+    let programs = app.configuration.programs.clone();
     task::spawn_blocking(move || {
         while let Ok(root) = receiver.recv() {
             let root = receiver.try_iter().last().unwrap_or(root);
-            let repo = Repository::load(&root);
+            let repo = Repository::load(&root, &programs);
             if updates.blocking_send((root, repo)).is_err() {
                 break;
             }
         }
     });
     app.update_status();
-    let mut goto = false;
     loop {
         app.reconnect_clipboard_if_due();
         let wait = app
@@ -224,174 +227,79 @@ async fn main() -> Result<()> {
             }
         };
 
-        if goto {
-            if let Event::Key(key) = event {
-                if key.kind != KeyEventKind::Release {
-                    goto = false;
-                    match key.code {
-                        KeyCode::Char('g') => app.top(),
-                        KeyCode::Char('e') => app.bottom(),
-                        _ => {}
-                    }
-                }
-                continue;
-            }
-        }
         if app.help.visible {
-            app.help.handle_event(event);
+            app.help.handle_event(event, &app.configuration.tui.keys);
         } else if app.commands.visible {
             app.command_event(event)?;
         } else {
             match event {
                 Event::Mouse(mouse) if app.configuration.mouse => app.mouse(mouse),
-                Event::Key(key) if key.kind == KeyEventKind::Release => {}
-                Event::Key(KeyEvent {
-                    code, modifiers, ..
-                }) => match (code, modifiers) {
-                    (KeyCode::Char(':'), KeyModifiers::NONE) => {
-                        app.commands.open(String::new());
-                    }
-                    (KeyCode::Esc, KeyModifiers::NONE) => {
-                        app.clear();
-                    }
-                    (KeyCode::Char(';'), KeyModifiers::NONE) => {
-                        app.change_root();
-                    }
-                    (KeyCode::Char('j'), KeyModifiers::NONE) => {
-                        app.previous_root();
-                    }
-                    (KeyCode::Char('q'), KeyModifiers::NONE) => {
-                        app.run_command(InputCommand::Quit, "")?;
-                    }
-                    (KeyCode::Char('Q'), KeyModifiers::SHIFT) => {
-                        app.quit_change(cmd.get_one::<String>("last-dir-path"))?;
-                    }
-                    (KeyCode::Char('h'), KeyModifiers::NONE) => {
-                        if let Some(output_path) = cmd.get_one::<String>("file-chooser-dir") {
-                            app.quit_print_dir(output_path.clone())?;
-                        } else if let Some(output_path) =
-                            cmd.get_one::<String>("file-chooser-single")
-                        {
-                            app.quit_print_file(output_path.clone())?;
-                        } else if let Some(output_path) =
-                            cmd.get_one::<String>("file-chooser-multiple")
-                        {
-                            app.quit_print_marked(output_path.clone())?;
+                Event::Key(key) => {
+                    let Some(action) = app.configuration.tui.keys.main(key) else {
+                        continue;
+                    };
+                    match action {
+                        Main::Commands => app.commands.open(String::new()),
+                        Main::CopyTo => app.cmd_cp(),
+                        Main::MoveTo => app.cmd_mv(),
+                        Main::Path => app.cmd_path(),
+                        Main::RunShell => app.run_command(InputCommand::Shell, "")?,
+                        Main::Parent => app.previous_root(),
+                        Main::Enter => app.change_root(),
+                        Main::Quit => app.quit()?,
+                        Main::QuitChange => {
+                            app.quit_change(cmd.get_one::<String>("last-dir-path"))?
                         }
+                        Main::Confirm => {
+                            if let Some(path) = cmd.get_one::<String>("file-chooser-dir") {
+                                app.quit_print_dir(path.clone())?;
+                            } else if let Some(path) = cmd.get_one::<String>("file-chooser-single")
+                            {
+                                app.quit_print_file(path.clone())?;
+                            } else if let Some(path) =
+                                cmd.get_one::<String>("file-chooser-multiple")
+                            {
+                                app.quit_print_marked(path.clone())?;
+                            }
+                        }
+                        Main::Down => app.down(),
+                        Main::Up => app.up(),
+                        Main::Top => app.top(),
+                        Main::Bottom => app.bottom(),
+                        Main::Toggle => app.expand_toggle(),
+                        Main::Collapse => app.collapse(),
+                        Main::Expand => app.expand(),
+                        Main::Mark => app.mark(),
+                        Main::FileManager => app.file_manager(),
+                        Main::EditWindow => app.editx(),
+                        Main::Edit => app.edit(),
+                        Main::EditTerminal => app.editnox(),
+                        Main::ShellWindow => app.shellx(),
+                        Main::Shell => app.shell(),
+                        Main::ShellRoot => app.shellx_root(),
+                        Main::Preview => app.preview(),
+                        Main::Open => app.open(),
+                        Main::Rename => app.rename(),
+                        Main::Vscode => app.vscode(),
+                        Main::VscodeRoot => app.vscode_root(),
+                        Main::Trash => app.trash(),
+                        Main::Images => app.images(),
+                        Main::Search => app.run_command(InputCommand::Search, "")?,
+                        Main::Hotkeys => app.help.open(),
+                        Main::Find => app.run_command(InputCommand::Find, "")?,
+                        Main::Drag => app.drag_and_drop(),
+                        Main::GitLog => app.git_log(),
+                        Main::NewDir => app.run_command(InputCommand::NewDirectory, "")?,
+                        Main::NewFile => app.run_command(InputCommand::NewFile, "")?,
+                        Main::Refresh => app.refresh(),
+                        Main::Copy => app.copy(),
+                        Main::Cut => app.cut(),
+                        Main::Hidden => app.toggle_hidden(),
+                        Main::Clear => app.clear_files(),
+                        Main::Paste => app.paste(false),
+                        Main::PasteRoot => app.paste(true),
                     }
-                    (KeyCode::Down, KeyModifiers::NONE) => {
-                        app.down();
-                    }
-                    (KeyCode::Char('k'), KeyModifiers::NONE) => {
-                        app.down();
-                    }
-                    (KeyCode::Up, KeyModifiers::NONE) => {
-                        app.up();
-                    }
-                    (KeyCode::Char('l'), KeyModifiers::NONE) => {
-                        app.up();
-                    }
-                    (KeyCode::Char('x'), KeyModifiers::NONE) => {
-                        app.expand_toggle();
-                    }
-                    (KeyCode::Left, KeyModifiers::NONE) => {
-                        app.collapse();
-                    }
-                    (KeyCode::Right, KeyModifiers::NONE) => {
-                        app.expand();
-                    }
-                    (KeyCode::Char(' '), KeyModifiers::NONE) => {
-                        app.mark();
-                    }
-                    (KeyCode::Char('F'), KeyModifiers::SHIFT) => {
-                        app.file_manager();
-                    }
-                    (KeyCode::Char('E'), KeyModifiers::SHIFT) => {
-                        app.editx();
-                    }
-                    (KeyCode::Char('e'), KeyModifiers::NONE) => {
-                        app.edit();
-                    }
-                    (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
-                        app.editnox();
-                    }
-                    (KeyCode::Char('S'), KeyModifiers::SHIFT) => {
-                        app.shellx();
-                    }
-                    (KeyCode::Char('s'), KeyModifiers::NONE) => {
-                        app.shell();
-                    }
-                    (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
-                        app.shellx_root();
-                    }
-                    (KeyCode::Char('i'), KeyModifiers::NONE) => {
-                        app.preview();
-                    }
-                    (KeyCode::Char('o'), KeyModifiers::NONE) => {
-                        app.open();
-                    }
-                    (KeyCode::Char('r'), KeyModifiers::NONE) => {
-                        app.rename();
-                    }
-                    (KeyCode::Char('V'), KeyModifiers::SHIFT) => {
-                        app.vscode();
-                    }
-                    (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
-                        app.vscode_root();
-                    }
-                    (KeyCode::Char('T'), KeyModifiers::SHIFT) => {
-                        app.trash();
-                    }
-                    (KeyCode::Char('I'), KeyModifiers::SHIFT) => {
-                        app.images();
-                    }
-                    (KeyCode::Char('/'), KeyModifiers::NONE) => {
-                        app.run_command(InputCommand::Search, "")?;
-                    }
-                    (KeyCode::Char('?'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                        app.help.open();
-                    }
-                    (KeyCode::Char('f'), KeyModifiers::NONE) => {
-                        app.run_command(InputCommand::Find, "")?;
-                    }
-                    (KeyCode::Char('D'), KeyModifiers::SHIFT) => {
-                        app.drag_and_drop();
-                    }
-                    (KeyCode::Char('L'), KeyModifiers::SHIFT) => {
-                        app.git_log();
-                    }
-                    (KeyCode::Char('N'), KeyModifiers::SHIFT) => {
-                        app.run_command(InputCommand::NewDirectory, "")?;
-                    }
-                    (KeyCode::Char('n'), KeyModifiers::NONE) => {
-                        app.run_command(InputCommand::NewFile, "")?;
-                    }
-                    (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
-                        app.refresh();
-                    }
-                    (KeyCode::Char('y'), KeyModifiers::NONE) => {
-                        app.copy();
-                    }
-                    (KeyCode::Char('c'), KeyModifiers::NONE) => {
-                        app.cut();
-                    }
-                    (KeyCode::Char('Z'), KeyModifiers::SHIFT) => {
-                        app.toggle_hidden();
-                    }
-                    (KeyCode::Char('C'), KeyModifiers::SHIFT) => {
-                        app.clear_files();
-                    }
-                    (KeyCode::Char('p'), KeyModifiers::NONE) => {
-                        app.paste(false);
-                    }
-                    (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
-                        app.paste(true);
-                    }
-                    (KeyCode::Char('g'), KeyModifiers::NONE) => goto = true,
-                    _ => {
-                        dbgf!(format!("Unknown event: {:?} {:?}", code, modifiers));
-                    }
-                },
+                }
                 _ => {}
             }
         }
@@ -472,18 +380,4 @@ async fn consume_clipboard_notifications(
             }
         }
     }
-}
-
-#[macro_export]
-macro_rules! dbgf {
-    ($arg:expr) => {{
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .write(true)
-            .open("/tmp/debuglog")
-            .unwrap();
-        writeln!(&mut file, "{:?}", $arg).unwrap();
-    }};
 }

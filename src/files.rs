@@ -206,67 +206,6 @@ impl File {
         FileIteratorRef::new(self)
     }
 
-    pub fn is_video(&self) -> bool {
-        if let Some(extension) = self.path.extension() {
-            if extension == "mkv"
-                || extension == "mp4"
-                || extension == "webm"
-                || extension == "wav"
-                || extension == "avi"
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn is_audio(&self) -> bool {
-        if let Some(extension) = self.path.extension() {
-            if extension == "mp3" {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn is_image(&self) -> bool {
-        if let Some(extension) = self.path.extension() {
-            if extension == "jpg"
-                || extension == "jpeg"
-                || extension == "png"
-                || extension == "svg"
-                || extension == "webp"
-                || extension == "gif"
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn is_archive(&self) -> bool {
-        if let Some(extension) = self.path.extension() {
-            if extension == "zip" || extension == "tar" || extension == "gz" {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn is_document(&self) -> bool {
-        if let Some(extension) = self.path.extension() {
-            if extension == "epub"
-                || extension == "pdf"
-                || extension == "mobi"
-                || extension == "ipynb"
-                || extension == "azw"
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     pub fn is_executable(&self) -> bool {
         self.metadata.permissions().mode() & 0o111 != 0
     }

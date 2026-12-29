@@ -32,11 +32,16 @@ Show version information.\&
 Specify config file location.\&
 .PP
 .RE
+--override <key=value>
+.RS 4
+Override one TOML setting for this run.\& Repeat for each setting.\&
+.PP
+.RE
 .SH CONFIGURATION
 .PP
 The file manager can be configured using a configuration file typically located in \fI$XDG_CONFIG_HOME/fm/config.\&toml\fR.\&
 .PP
-A sample configuration file can be found in the git repository.\&
+The repository root contains the default \fIconfig.\&toml\fR.\& Omitted settings use the built-in defaults.\&
 .PP
 .SH COMMANDS
 .PP

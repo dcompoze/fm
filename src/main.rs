@@ -1,7 +1,5 @@
-#![allow(unused)]
 use std::fs::OpenOptions;
 use std::io::{Cursor, Write};
-use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread::sleep;
 use std::time::Duration;
@@ -34,7 +32,6 @@ use tokio::task;
 mod application;
 mod commands;
 mod config;
-pub(crate) mod error;
 pub(crate) mod files;
 mod help;
 mod status;

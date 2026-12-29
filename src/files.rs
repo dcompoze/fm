@@ -1,17 +1,12 @@
-#![allow(unused)]
 use std::cell::OnceCell;
 use std::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd};
-use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::{fs, io, path, process};
+use std::path::PathBuf;
+use std::{fs, io};
 
-use anyhow::{anyhow, Error, Result};
-use git2::{DiffOptions, Repository};
-use ratatui::style::{Color, Style};
+use anyhow::{Error, Result};
+use ratatui::style::Style;
 use ratatui::text::Span;
-
-use crate::Config;
 
 #[derive(Clone, Debug)]
 pub struct File {
@@ -122,19 +117,6 @@ pub fn file_at_index<'a>(
         }
     }
     None
-}
-
-pub fn apply_to_all<'a>(
-    file: &'a mut File,
-    arg: Option<String>,
-    f: fn(&'a mut File, Option<String>) -> &'a mut File,
-) {
-    let file = f(file, arg.clone());
-    if !file.descendants.is_empty() {
-        for descendant in &mut file.descendants {
-            apply_to_all(descendant, arg.clone(), f);
-        }
-    }
 }
 
 impl File {
@@ -276,55 +258,4 @@ fn count_files(file: &File, count: &mut u32) {
             count_files(descendant, count);
         }
     }
-}
-
-fn git_modified<'a>(file: Box<File>) -> Result<Span<'a>, Error> {
-    if let Ok(repo) = Repository::open(".") {
-        if let Some(repo_path) = repo.path().parent() {
-            if let Ok(submodule_path) = file.path.strip_prefix(repo_path) {
-                if repo
-                    .find_submodule(&submodule_path.to_string_lossy())
-                    .is_ok()
-                {
-                    return Ok(Span::styled(" S", Style::default().fg(Color::Cyan)));
-                }
-            }
-        }
-    } else {
-        return Ok(Span::raw(""));
-    }
-
-    // Check if file is a submodule.
-    if let Ok(output) = process::Command::new("fm-git-submodule")
-        .arg(file.path.clone())
-        .output()
-    {
-        let output_str = String::from_utf8_lossy(&output.stdout);
-        if output_str == " S" {
-            return Ok(Span::styled(" S", Style::default().fg(Color::Cyan)));
-        }
-    }
-
-    // Check git file status.
-    if let Ok(output) = process::Command::new("fm-git-status")
-        .arg(file.path.clone())
-        .output()
-    {
-        let output_str = String::from_utf8_lossy(&output.stdout);
-        if output_str.is_empty() {
-            return Ok(Span::styled("", Style::default().fg(Color::Yellow)));
-        } else if output_str.eq("U") {
-            return Ok(Span::styled(
-                format!(" {}", output_str),
-                Style::default().fg(Color::Red),
-            ));
-        } else {
-            return Ok(Span::styled(
-                format!(" {}", output_str),
-                Style::default().fg(Color::Yellow),
-            ));
-        }
-    }
-
-    Ok(Span::raw(""))
 }

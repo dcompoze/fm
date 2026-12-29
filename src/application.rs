@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt::Display;
-use std::fs::OpenOptions;
 use std::io::{Cursor, ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -24,7 +23,6 @@ use fm::clipboard::{
     get_socket_path, ClipboardItem as TimedClipboardItem, ClipboardOperation, ClipboardState,
     HybridClock, HybridTimestamp,
 };
-use fs4::FileExt;
 use log::{error, info};
 use prost::Message;
 use ratatui::backend::CrosstermBackend;
@@ -38,17 +36,6 @@ use crate::commands::{Command, Commands};
 use crate::help::Help;
 use crate::status::{Level, Notice, Repository};
 use crate::{proto, ui, Config, File};
-
-/// Get the fm data directory.
-fn get_fm_data_dir() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
-                .join(".local/share")
-        })
-        .join("fm")
-}
 
 /// File type for styling purposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,7 +336,7 @@ impl<'a> Application<'a> {
                 let mut indent_span = Line::from(vec![]);
                 //let mut indent_span = Line::from(vec![guide_span.clone(), mark_span.clone(),
                 // separator_span.clone()]);
-                for _ in (0..indent) {
+                for _ in 0..indent {
                     let final_span = indent_span.clone();
                     indent_span = Line::from(vec![
                         guide_span.clone(),
@@ -358,7 +345,6 @@ impl<'a> Application<'a> {
                     ]);
                     indent_span.spans.extend(final_span.spans);
                 }
-                //let git_modified_span = git_modified(descendant.clone())?;
                 let mut count_span = descendant.info_count()?;
                 let item_name = descendant
                     .path
@@ -1276,7 +1262,7 @@ impl<'a> Application<'a> {
         )?;
         let mut output_file = fs::File::create(output_path)?;
         for path in paths {
-            writeln!(output_file, "{}", path);
+            writeln!(output_file, "{path}")?;
         }
         process::exit(0);
     }
@@ -1314,27 +1300,9 @@ impl<'a> Application<'a> {
     pub fn quit_print_file(&mut self, output_path: String) -> Result<(), Error> {
         if let Some(selected) = self.selected() {
             if selected.metadata.is_file() {
-                self.quit_and_print(output_path, vec![selected.path.to_string_lossy().into()]);
+                self.quit_and_print(output_path, vec![selected.path.to_string_lossy().into()])?;
             }
         }
-        Ok(())
-    }
-
-    pub fn save_cut_path(cut_path: String) -> Result<(), Error> {
-        let file_path = get_fm_data_dir().join("cut");
-
-        let mut file_handle = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(file_path)?;
-
-        FileExt::lock(&file_handle)?;
-
-        file_handle.write_all(cut_path.as_bytes())?;
-        file_handle.sync_all()?;
-        FileExt::unlock(&file_handle)?;
         Ok(())
     }
 }

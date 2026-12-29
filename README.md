@@ -36,8 +36,6 @@ This is a list of features and design decisions for `fm`:
 
 - Can be used as a file picker (I use it with `xdg-desktop-portal` to select files).
 
-- Supports optional Unicode icons for each file type.
-
 - Mouse integration for scrolling, navigating directories and opening files.
 
 ## Configuration
@@ -45,8 +43,6 @@ This is a list of features and design decisions for `fm`:
 The file manager can be configured using a configuration file typically located in `$XDG_CONFIG_HOME/fm/config.toml`.
 
 A sample configuration file can be found in `desktop/config.toml` in this repository.
-
-File and directory icons are hidden by default. Set `icons = true` above the first TOML section to show them.
 
 ## Navigation
 

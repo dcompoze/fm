@@ -168,11 +168,7 @@ pub fn breadcrumbs(path: &Path, body: Rect) -> Breadcrumbs<'_> {
             line.spans.push(Span::styled(" · ", MUTED));
         }
         let start = usize::from(body.x) + 1 + line.width();
-        let style = if dir == path {
-            ACTIVE
-        } else {
-            Style::default()
-        };
+        let style = if dir == path { ACTIVE } else { MUTED };
         targets.push((start..start + name.width(), dir));
         line.spans.push(Span::styled(name, style));
     }

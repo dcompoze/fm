@@ -11,27 +11,7 @@ pub const DEFAULT_CONFIG: &str = include_str!("../desktop/config.toml");
 pub struct Config {
     pub mouse: bool,
     pub show_hidden: bool,
-    #[serde(default)]
-    pub icons: bool,
     pub shell: Vec<String>,
-    pub style: Style,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct Style {
-    pub directory: FilesStyle,
-    pub file: FilesStyle,
-    pub archive: FilesStyle,
-    pub video: FilesStyle,
-    pub audio: FilesStyle,
-    pub image: FilesStyle,
-    pub document: FilesStyle,
-    pub link: FilesStyle,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct FilesStyle {
-    pub icon: String,
 }
 
 pub fn read_config<P: AsRef<Path>>(path: P) -> Result<Config> {
@@ -45,10 +25,8 @@ pub fn read_config<P: AsRef<Path>>(path: P) -> Result<Config> {
 
 impl Config {
     pub fn set_key(&mut self, key: &str, value: &str) {
-        match key {
-            "show_hidden" => self.show_hidden = value == "true",
-            "icons" => self.icons = value == "true",
-            _ => {}
+        if key == "show_hidden" {
+            self.show_hidden = value == "true";
         }
     }
 }
@@ -58,13 +36,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn icons_are_opt_in() -> Result<()> {
-        assert!(!read_config("./desktop/config.toml")?.icons);
-        let legacy = DEFAULT_CONFIG.replace("icons = false", "");
-        let mut config: Config = toml::from_str(&legacy)?;
-        assert!(!config.icons);
-        config.set_key("icons", "true");
-        assert!(config.icons);
+    fn hidden_files_override() -> Result<()> {
+        let mut config = read_config("./desktop/config.toml")?;
+        assert!(!config.show_hidden);
+        config.set_key("show_hidden", "true");
+        assert!(config.show_hidden);
         Ok(())
     }
 }

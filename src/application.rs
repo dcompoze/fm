@@ -95,22 +95,6 @@ impl FileType {
             FileType::Regular => Color::Reset,
         }
     }
-
-    /// Get the icon for this file type from config.
-    pub fn icon<'a>(&self, config: &'a Config) -> &'a str {
-        match self {
-            FileType::Symlink => &config.style.link.icon,
-            FileType::Video => &config.style.video.icon,
-            FileType::Audio => &config.style.audio.icon,
-            FileType::Image => &config.style.image.icon,
-            FileType::Archive => &config.style.archive.icon,
-            FileType::Document => &config.style.document.icon,
-            FileType::Directory => &config.style.directory.icon,
-            FileType::GitModule => &config.style.directory.icon,
-            FileType::Executable => &config.style.file.icon,
-            FileType::Regular => &config.style.file.icon,
-        }
-    }
 }
 
 /// Run an external command and wait for it to complete.
@@ -283,12 +267,7 @@ impl<'a> Application<'a> {
     pub fn draw(&mut self) -> Result<(), Error> {
         self.terminal.autoresize()?;
         let areas = ui::layout(self.terminal.get_frame().area());
-        let files = self.item_list(
-            0,
-            usize::from(areas.tree.width),
-            &self.status.modules,
-            &self.configuration,
-        )?;
+        let files = self.item_list(usize::from(areas.tree.width))?;
         let title = ui::breadcrumbs(&self.files.path, areas.body).line;
         let status = self.statusbar(usize::from(areas.status.width));
         self.terminal.draw(|frame| {
@@ -312,23 +291,14 @@ impl<'a> Application<'a> {
         Ok(())
     }
 
-    pub fn item_list(
-        &self,
-        indent: usize,
-        frame_width: usize,
-        git_modules: &HashSet<PathBuf>,
-        config: &Config,
-    ) -> Result<Vec<ListItem<'a>>, Error> {
-        let root = &self.files;
-        self.item_file(indent, frame_width, git_modules, config, root)
+    pub fn item_list(&self, frame_width: usize) -> Result<Vec<ListItem<'a>>> {
+        self.item_file(0, frame_width, &self.files)
     }
 
     fn item_file(
         &self,
         indent: usize,
         frame_width: usize,
-        git_modules: &HashSet<PathBuf>,
-        config: &Config,
         file: &File,
     ) -> Result<Vec<ListItem<'a>>> {
         let mut items: Vec<ListItem> = Vec::new();
@@ -363,14 +333,8 @@ impl<'a> Application<'a> {
                     .ok_or(anyhow!("invalid path"))?
                     .to_string_lossy();
 
-                let file_type = FileType::from_file(descendant, git_modules);
-                let color = file_type.color();
-                let name = ui::clean(&item_name);
-                let item_text = if config.icons {
-                    format!("{}  {name}", file_type.icon(config))
-                } else {
-                    name
-                };
+                let color = FileType::from_file(descendant, &self.status.modules).color();
+                let item_text = ui::clean(&item_name);
                 let item_pad_width = frame_width.saturating_sub(
                     item_text.width()
                         + indent_span.width()
@@ -399,7 +363,7 @@ impl<'a> Application<'a> {
                 items.push(ListItem::new(indent_span));
                 if !descendant.descendants.is_empty() {
                     let mut descendant_items =
-                        self.item_file(indent + 1, frame_width, git_modules, config, descendant)?;
+                        self.item_file(indent + 1, frame_width, descendant)?;
                     items.append(&mut descendant_items);
                 }
             }

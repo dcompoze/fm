@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -51,7 +50,7 @@ fn unicode_rows_preserve_scroll_offset() -> Result<()> {
     with_application(|app| {
         let mut terminal = Terminal::new(TestBackend::new(60, 5))?;
         app.bottom();
-        let items = app.item_list(0, 60, &HashSet::new(), &app.configuration)?;
+        let items = app.item_list(60)?;
         terminal.draw(|frame| {
             frame.render_stateful_widget(List::new(items), frame.area(), &mut app.list_state);
         })?;
@@ -59,7 +58,7 @@ fn unicode_rows_preserve_scroll_offset() -> Result<()> {
         assert_eq!(app.list_state.offset(), 35);
         let buffer = terminal.backend().buffer();
         let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
-        assert!(text.contains("file-35-界"));
+        assert!(text.starts_with("file-35-界"));
         assert!(text.contains("file-39-界"));
         assert_ne!(buffer[(59, 0)].symbol(), " ");
         assert_ne!(buffer[(59, 4)].symbol(), " ");
@@ -162,7 +161,8 @@ fn breadcrumbs_preserve_the_active_directory() -> Result<()> {
         if width == 80 {
             assert_eq!(header.targets[1], (9..14, path.parent().unwrap()));
             assert_eq!(buffer[(9, 0)].symbol(), "a");
-            assert_eq!(buffer[(9, 0)].fg, Color::Reset);
+            assert_eq!(Some(buffer[(2, 0)].fg), ui::MUTED.fg);
+            assert_eq!(Some(buffer[(9, 0)].fg), ui::MUTED.fg);
         }
     }
     Ok(())

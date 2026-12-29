@@ -1,4 +1,5 @@
 icon_spacing = 2
+icons = false
 indent_first_level = false
 indent_guide = "│"
 indent_spaces = 3

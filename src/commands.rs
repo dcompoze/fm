@@ -1,4 +1,4 @@
-use crate::{application::Application, status::Level, ui};
+use crate::{application::Application, ui};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -6,31 +6,50 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
+    Search,
     Copy,
+    Find,
+    Hidden,
+    Hotkeys,
     Move,
     NewDirectory,
     NewFile,
+    Open,
     Path,
+    Preview,
     Quit,
-    Search,
+    Refresh,
+    Rename,
     Shell,
 }
 
 impl Command {
-    pub fn name(self) -> &'static str {
+    fn label(self) -> (&'static str, &'static str) {
         match self {
-            Self::Copy => "cp",
-            Self::Move => "mv",
-            Self::NewDirectory => "new-dir",
-            Self::NewFile => "new-file",
-            Self::Path => "path",
-            Self::Quit => "quit",
-            Self::Search => "search",
-            Self::Shell => "sh",
+            Self::Search => ("search", "Search the current file list"),
+            Self::Copy => ("cp", "Copy to the target directory"),
+            Self::Find => ("find", "Find files recursively"),
+            Self::Hidden => ("hidden", "Toggle hidden files"),
+            Self::Hotkeys => ("hotkeys", "Show keyboard shortcuts"),
+            Self::Move => ("mv", "Move to the target directory"),
+            Self::NewDirectory => ("new-dir", "Create a directory"),
+            Self::NewFile => ("new-file", "Create a file"),
+            Self::Open => ("open", "Open the selected item"),
+            Self::Path => ("path", "Copy the selected path"),
+            Self::Preview => ("preview", "Preview the selected item"),
+            Self::Quit => ("quit", "Quit the file manager"),
+            Self::Refresh => ("refresh", "Reload the file tree"),
+            Self::Rename => ("rename", "Rename selected items"),
+            Self::Shell => ("sh", "Run a shell command"),
         }
+    }
+
+    pub fn name(self) -> &'static str {
+        self.label().0
     }
 
     pub fn takes_argument(self) -> bool {
@@ -42,301 +61,276 @@ impl Command {
 }
 
 const COMMANDS: &[Command] = &[
+    Command::Search,
     Command::Copy,
+    Command::Find,
+    Command::Hidden,
+    Command::Hotkeys,
     Command::Move,
     Command::NewDirectory,
     Command::NewFile,
+    Command::Open,
     Command::Path,
+    Command::Preview,
     Command::Quit,
-    Command::Search,
+    Command::Refresh,
+    Command::Rename,
     Command::Shell,
 ];
-
-const WIDTH: u16 = 64;
 
 #[derive(Default)]
 pub struct Commands {
     pub visible: bool,
-    pub input: String,
-    pub suggestions: Suggestions,
+    input: String,
+    cursor: usize,
+    items: Vec<Command>,
+    selected: usize,
+}
+
+struct CommandLayout {
+    popup: ui::Popup,
+    list: Rect,
+    offset: usize,
+    name_width: usize,
 }
 
 impl Commands {
     pub fn open(&mut self, input: String) {
         self.visible = true;
+        self.cursor = input.len();
         self.input = input;
-        self.suggestions.reset();
+        self.filter();
     }
 
     pub fn close(&mut self) {
         *self = Self::default();
     }
 
-    pub fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
-        self.suggestions.render(frame, &self.input, area);
+    fn invocation(&self) -> Option<(Command, &str)> {
+        let (name, args) = self.input.trim_start().split_once(char::is_whitespace)?;
+        let name = name.to_ascii_lowercase();
+        let mut matches = COMMANDS
+            .iter()
+            .copied()
+            .filter(|cmd| cmd.name().starts_with(&name));
+        let first = matches.next()?;
+        if !first.takes_argument() && !args.trim().is_empty() {
+            return None;
+        }
+        (first.name() == name || matches.next().is_none()).then_some((first, args.trim()))
+    }
+
+    fn filter(&mut self) {
+        self.selected = 0;
+        self.items.clear();
+        if let Some((command, _)) = self.invocation() {
+            self.items.push(command);
+            return;
+        }
+        let query = self.input.trim().to_ascii_lowercase();
+        self.items.extend(COMMANDS.iter().copied().filter(|cmd| {
+            let (name, description) = cmd.label();
+            name.contains(&query) || description.to_ascii_lowercase().contains(&query)
+        }));
+        self.items.sort_by_key(|cmd| {
+            let name = cmd.name();
+            (
+                name != query,
+                !name.starts_with(&query),
+                !name.contains(&query),
+            )
+        });
+    }
+
+    fn select(&mut self, delta: isize) {
+        if !self.items.is_empty() {
+            self.selected =
+                (self.selected as isize + delta).rem_euclid(self.items.len() as isize) as usize;
+        }
+    }
+
+    fn complete(&mut self, index: usize) {
+        if self.invocation().is_some() {
+            return;
+        }
+        if let Some(command) = self.items.get(index) {
+            self.open(format!("{} ", command.name()));
+        }
+    }
+
+    fn insert(&mut self, text: &str) {
+        let text = if self.input.is_empty() {
+            text.strip_prefix(':').unwrap_or(text)
+        } else {
+            text
+        };
+        let text = ui::clean(text);
+        self.input.insert_str(self.cursor, &text);
+        self.cursor += text.len();
+        self.filter();
+    }
+
+    fn edit(&mut self, key: KeyEvent) {
+        let before = self.input[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        let after = self.input[self.cursor..]
+            .chars()
+            .next()
+            .map_or(self.cursor, |c| self.cursor + c.len_utf8());
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.close(),
+            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => self.select(-1),
+            KeyCode::Tab => self.complete(self.selected),
+            KeyCode::Up | KeyCode::BackTab => self.select(-1),
+            KeyCode::Down => self.select(1),
+            KeyCode::Char('n' | 'k') if control => self.select(1),
+            KeyCode::Char('p' | 'l') if control => self.select(-1),
+            KeyCode::Left => self.cursor = before,
+            KeyCode::Right => self.cursor = after,
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.input.len(),
+            KeyCode::Backspace => {
+                self.input.drain(before..self.cursor);
+                self.cursor = before;
+                self.filter();
+            }
+            KeyCode::Delete => {
+                self.input.drain(self.cursor..after);
+                self.filter();
+            }
+            KeyCode::Char('u') if control => self.open(String::new()),
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.insert(c.encode_utf8(&mut [0; 4]));
+            }
+            _ => {}
+        }
+    }
+
+    fn layout(&self, available: Rect) -> CommandLayout {
+        let (name, description) = ui::column_widths(COMMANDS.iter().copied().map(Command::label));
+        let name_width = name + ui::COLUMN_GAP;
+        let popup = ui::Popup::new(
+            available,
+            "Commands",
+            name_width + description,
+            COMMANDS.len().min(24) + 1,
+        );
+        let inner = popup.inner;
+        let list = Rect::new(
+            inner.x,
+            inner.y + 1,
+            inner.width,
+            inner.height.saturating_sub(1),
+        );
+        let height = usize::from(list.height);
+        let offset = self
+            .selected
+            .saturating_sub(height / 2)
+            .min(self.items.len().saturating_sub(height));
+        CommandLayout {
+            popup,
+            list,
+            offset,
+            name_width,
+        }
+    }
+
+    fn mouse(&mut self, mouse: MouseEvent, available: Rect) {
+        let layout = self.layout(available);
+        let point = (mouse.column, mouse.row).into();
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.select(-1),
+            MouseEventKind::ScrollDown => self.select(1),
+            MouseEventKind::Down(MouseButton::Left) if layout.list.contains(point) => {
+                self.complete(layout.offset + usize::from(mouse.row - layout.list.y));
+            }
+            MouseEventKind::Down(MouseButton::Left) if !layout.popup.area.contains(point) => {
+                self.close()
+            }
+            _ => {}
+        }
+    }
+
+    pub fn render(&self, frame: &mut Frame<'_>, available: Rect) {
+        let CommandLayout {
+            popup,
+            list,
+            offset,
+            name_width,
+        } = self.layout(available);
+        popup.draw(frame);
+        let inner = popup.inner;
+        if inner.is_empty() {
+            return;
+        }
+        let cursor = self.input[..self.cursor].width();
+        let scroll = cursor.saturating_sub(usize::from(inner.width - 1));
+        frame.render_widget(
+            Paragraph::new(self.input.as_str()).scroll((0, scroll.min(u16::MAX as usize) as u16)),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        frame.set_cursor_position((inner.x + (cursor - scroll) as u16, inner.y));
+        if list.is_empty() {
+            return;
+        }
+        if self.items.is_empty() {
+            ui::placeholder(frame, list, "No match");
+            return;
+        }
+        for (row, command) in self
+            .items
+            .iter()
+            .skip(offset)
+            .take(usize::from(list.height))
+            .enumerate()
+        {
+            let (name, description) = command.label();
+            let line = Line::from(vec![
+                Span::raw(format!("{name:<name_width$}")),
+                Span::styled(description, ui::MUTED),
+            ]);
+            let style = if row + offset == self.selected {
+                ui::HIGHLIGHT
+            } else {
+                ui::BASE
+            };
+            frame.render_widget(
+                Paragraph::new(line).style(style),
+                Rect::new(list.x, list.y + row as u16, list.width, 1),
+            );
+        }
     }
 }
 
 impl Application<'_> {
     pub fn command_event(&mut self, event: Event) -> anyhow::Result<()> {
-        let modal = ui::layout(self.terminal.get_frame().area()).modal;
-        let bar = &mut self.commands;
-        let submit = match event {
-            Event::Mouse(mouse) => bar.suggestions.mouse(&bar.input, mouse, modal),
+        let commands = &mut self.commands;
+        match event {
+            Event::Mouse(mouse) => {
+                commands.mouse(mouse, ui::layout(self.terminal.get_frame().area()).modal)
+            }
+            Event::Paste(text) => commands.insert(&text),
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if bar.suggestions.navigate(&bar.input, key, modal.width) {
-                    return Ok(());
-                }
-                match key.code {
-                    KeyCode::Enter => true,
-                    KeyCode::Esc => {
-                        bar.close();
-                        false
-                    }
-                    KeyCode::Backspace => {
-                        if bar.input.pop().is_none() {
-                            bar.close();
-                        }
-                        false
-                    }
-                    KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                        bar.input.clear();
-                        false
-                    }
-                    KeyCode::Char(c)
-                        if !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                    {
-                        bar.input.push(c);
-                        false
-                    }
-                    _ => false,
+                if key.code != KeyCode::Enter {
+                    commands.edit(key);
+                } else if let Some(&command) = commands.items.get(commands.selected) {
+                    let argument = commands
+                        .invocation()
+                        .map_or("", |(_, args)| args)
+                        .to_owned();
+                    self.run_command(command, &argument)?;
                 }
             }
-            _ => false,
-        };
-        if submit {
-            let input = bar.input.clone();
-            if let Some((command, argument)) = bar.suggestions.resolve(&input) {
-                self.run_command(command, argument)?;
-            } else if input.trim().is_empty() {
-                bar.close();
-            } else {
-                self.notify(Level::Warning, "The command or its arguments are invalid.");
-            }
+            _ => {}
         }
-
         Ok(())
-    }
-}
-
-struct Grid {
-    width: usize,
-    columns: usize,
-    rows: usize,
-}
-
-impl Grid {
-    fn new(entries: &[Command], width: u16) -> Self {
-        let item = COMMANDS
-            .iter()
-            .map(|command| command.name().len() + 1)
-            .max()
-            .unwrap_or(0);
-        let columns = ((usize::from(width) + 2) / (item + 2)).clamp(1, 4);
-        Self {
-            width: (usize::from(width) + 2) / columns - 2,
-            columns,
-            rows: entries.len().div_ceil(columns),
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct Suggestions {
-    query: String,
-    selected: usize,
-    moved: bool,
-}
-
-fn matching_commands(input: &str) -> Vec<Command> {
-    let typed = input
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let (exact, prefixed): (Vec<_>, Vec<_>) = COMMANDS
-        .iter()
-        .copied()
-        .filter(|command| command.name().starts_with(&typed))
-        .partition(|command| command.name() == typed);
-    exact.into_iter().chain(prefixed).collect()
-}
-
-impl Suggestions {
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    fn update(&mut self, input: &str) {
-        if self.query != input {
-            self.query = input.to_owned();
-            self.selected = 0;
-            self.moved = false;
-        }
-    }
-
-    pub fn navigate(&mut self, input: &str, key: KeyEvent, width: u16) -> bool {
-        self.update(input);
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        let (delta, across) = match key.code {
-            KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => (-1, false),
-            KeyCode::Down | KeyCode::Tab => (1, false),
-            KeyCode::Up | KeyCode::BackTab => (-1, false),
-            KeyCode::Char('n' | 'k') if control => (1, false),
-            KeyCode::Char('p' | 'l') if control => (-1, false),
-            KeyCode::Right => (1, true),
-            KeyCode::Left => (-1, true),
-            KeyCode::Char(';') if control => (1, true),
-            KeyCode::Char('j') if control => (-1, true),
-            _ => return false,
-        };
-        let entries = matching_commands(input);
-        if entries.is_empty() {
-            return true;
-        }
-        self.moved = true;
-        if across {
-            let rows = Grid::new(&entries, width.min(WIDTH).saturating_sub(4)).rows as isize;
-            let target = self.selected as isize + delta * rows;
-            if (0..entries.len() as isize).contains(&target) {
-                self.selected = target as usize;
-            }
-        } else {
-            self.selected =
-                (self.selected as isize + delta).rem_euclid(entries.len() as isize) as usize;
-        }
-        true
-    }
-
-    pub fn resolve<'a>(&mut self, input: &'a str) -> Option<(Command, &'a str)> {
-        self.update(input);
-        if input.trim().is_empty() && !self.moved {
-            return None;
-        }
-        let command = *matching_commands(input).get(self.selected)?;
-        let argument = input
-            .trim()
-            .split_once(char::is_whitespace)
-            .map_or("", |(_, rest)| rest.trim());
-        (command.takes_argument() || argument.is_empty()).then_some((command, argument))
-    }
-
-    fn layout(&self, available: Rect, entries: &[Command]) -> (Rect, Grid, usize) {
-        let width = available.width.min(WIDTH).saturating_sub(4);
-        let grid = Grid::new(entries, width);
-        let height = Grid::new(COMMANDS, width).rows.max(3) as u16 + 3;
-        let area = ui::centered(available, WIDTH, height);
-        let height = usize::from(area.height.saturating_sub(3));
-        let scroll = (self.selected % grid.rows.max(1)).saturating_sub(height.saturating_sub(1));
-        (area, grid, scroll)
-    }
-
-    pub fn mouse(&mut self, input: &str, mouse: MouseEvent, available: Rect) -> bool {
-        self.update(input);
-        let entries = matching_commands(input);
-        let (area, grid, scroll) = self.layout(available, &entries);
-        let x = mouse.column;
-        let y = mouse.row;
-        if x < area.x || x >= area.right() || y < area.y || y >= area.bottom() {
-            return false;
-        }
-        let key = match mouse.kind {
-            MouseEventKind::ScrollDown => KeyCode::Down,
-            MouseEventKind::ScrollUp => KeyCode::Up,
-            MouseEventKind::Down(MouseButton::Left) => {
-                if x < area.x + 2
-                    || x >= area.right().saturating_sub(2)
-                    || y < area.y + 2
-                    || y >= area.bottom().saturating_sub(1)
-                {
-                    return false;
-                }
-                let column = usize::from(x - area.x - 2) / (grid.width + 2);
-                let row = usize::from(y - area.y - 2) + scroll;
-                let index = column * grid.rows + row;
-                if row < grid.rows
-                    && index < entries.len()
-                    && usize::from(x - area.x - 2) % (grid.width + 2) < grid.width
-                {
-                    self.selected = index;
-                    self.moved = true;
-                    return true;
-                }
-                return false;
-            }
-            _ => return false,
-        };
-        self.navigate(
-            input,
-            KeyEvent::new(key, KeyModifiers::NONE),
-            available.width,
-        );
-        false
-    }
-
-    pub fn render(&mut self, frame: &mut Frame<'_>, input: &str, available: Rect) {
-        self.update(input);
-        let entries = matching_commands(input);
-        let (area, grid, scroll) = self.layout(available, &entries);
-        let inner = ui::popup(frame, area, "Commands");
-        if inner.is_empty() {
-            return;
-        }
-        let input = Line::from(vec![
-            Span::styled(": ", ui::MUTED),
-            Span::raw(ui::clean(input)),
-        ]);
-        let cursor = input.width().min(usize::from(inner.width - 1)) as u16;
-        let offset = input
-            .width()
-            .saturating_sub(usize::from(cursor))
-            .min(usize::from(u16::MAX)) as u16;
-        frame.render_widget(
-            Paragraph::new(input).scroll((0, offset)),
-            Rect::new(inner.x, inner.y, inner.width, 1),
-        );
-        frame.set_cursor_position((inner.x + cursor, inner.y));
-        let list = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
-        if entries.is_empty() {
-            ui::placeholder(frame, list, "No match");
-            return;
-        }
-        for column in 0..grid.columns {
-            for row in scroll..grid.rows.min(scroll + usize::from(list.height)) {
-                let index = column * grid.rows + row;
-                let Some(command) = entries.get(index) else {
-                    break;
-                };
-                let x = list.x + (column * (grid.width + 2)) as u16;
-                let area = Rect::new(
-                    x,
-                    list.y + (row - scroll) as u16,
-                    grid.width.min(list.width as usize) as u16,
-                    1,
-                );
-                let style = if index == self.selected {
-                    ui::HIGHLIGHT
-                } else {
-                    ui::BASE
-                };
-                frame.render_widget(
-                    Paragraph::new(format!(":{}", command.name())).style(style),
-                    area,
-                );
-            }
-        }
     }
 }
 
@@ -348,87 +342,96 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn commands_match_names_with_arguments() {
-        assert_eq!(
-            matching_commands(" NEW name "),
-            vec![Command::NewDirectory, Command::NewFile]
-        );
-        assert_eq!(
-            matching_commands("s"),
-            vec![Command::Search, Command::Shell]
-        );
-        assert_eq!(
-            matching_commands("sh printf 'hello world'"),
-            vec![Command::Shell]
-        );
-        assert_eq!(matching_commands("Q"), vec![Command::Quit]);
-        for input in ["unknown", "界"] {
-            assert!(matching_commands(input).is_empty());
-        }
-        let mut suggestions = Suggestions::default();
-        assert_eq!(
-            suggestions.resolve(" SE hello world "),
-            Some((Command::Search, "hello world"))
-        );
-        assert_eq!(suggestions.resolve("q"), Some((Command::Quit, "")));
-        assert!(suggestions.resolve(" ").is_none());
-        assert!(suggestions.resolve("quit unexpected").is_none());
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
     }
 
     #[test]
-    fn commands_share_one_modal() -> Result<()> {
-        for (width, height) in [(100, 20), (30, 12), (20, 6), (0, 0), (1, 1), (2, 2)] {
-            let mut terminal = Terminal::new(TestBackend::new(width, height))?;
-            terminal.draw(|frame| Suggestions::default().render(frame, "new", frame.area()))?;
-            if width >= 30 {
-                let buffer = terminal.backend().buffer();
+    fn filter_ranks_names_before_descriptions() {
+        let mut commands = Commands::default();
+        commands.open("SH".into());
+        assert_eq!(commands.items[0], Command::Shell);
+        commands.open("quit unexpected".into());
+        assert!(commands.items.is_empty());
+        commands.open("CREATE".into());
+        assert_eq!(commands.items, [Command::NewDirectory, Command::NewFile]);
+        commands.edit(key(KeyCode::Down));
+        commands.edit(key(KeyCode::Tab));
+        assert_eq!(commands.input, "new-file ");
+        assert_eq!(commands.items, [Command::NewFile]);
+        commands.insert("a file.txt");
+        assert_eq!(
+            commands.invocation(),
+            Some((Command::NewFile, "a file.txt"))
+        );
+    }
+
+    #[test]
+    fn cursor_edits_preserve_unicode_arguments() {
+        let mut commands = Commands::default();
+        commands.open(String::new());
+        commands.insert(":sh echo 界x");
+        commands.edit(key(KeyCode::Left));
+        commands.edit(key(KeyCode::Backspace));
+        commands.edit(key(KeyCode::Char('ä')));
+        commands.edit(key(KeyCode::Delete));
+        assert_eq!(commands.invocation(), Some((Command::Shell, "echo ä")));
+    }
+
+    #[test]
+    fn filtering_preserves_modal_bounds() -> Result<()> {
+        let mut commands = Commands::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 36))?;
+        let area = terminal.get_frame().area();
+        let layout = commands.layout(area);
+        let bounds = layout.popup.area;
+        let list = layout.list;
+        assert_eq!(list.height as usize, COMMANDS.len());
+        for input in ["", "new", "unknown", &"search 界".repeat(12)] {
+            commands.open(input.to_owned());
+            terminal.draw(|frame| commands.render(frame, area))?;
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(bounds.x, bounds.y)].symbol(), "┌");
+            assert_eq!(
+                buffer[(bounds.right() - 1, bounds.bottom() - 1)].symbol(),
+                "┘"
+            );
+            if input == "new" {
                 let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
-                assert!(text.contains("┌ Commands "));
-                assert!(text.contains(": new"));
-                assert!(text.contains(":new-file"));
-                assert!(text.contains(":new-dir"));
-                assert!(!text.contains(":quit"));
+                assert!(text.contains("new-dir   Create a directory"));
+                assert!(text.contains("new-file  Create a file"));
+                assert_eq!(
+                    buffer[(list.x + layout.name_width as u16, list.y)].fg,
+                    ui::MUTED.fg.unwrap()
+                );
+                assert_eq!(
+                    buffer[(list.right() - 1, list.y)].bg,
+                    ui::HIGHLIGHT.bg.unwrap()
+                );
+            }
+            if input == "unknown" {
+                let middle = (list.x + list.width / 2 - 4, list.y + list.height / 2);
+                assert_eq!(buffer[middle].symbol(), "N");
             }
         }
         Ok(())
     }
 
     #[test]
-    fn navigation_follows_grid_columns() {
-        let mut suggestions = Suggestions::default();
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        suggestions.navigate("n", key(KeyCode::Tab), 30);
-        assert_eq!(suggestions.resolve("n"), Some((Command::NewFile, "")));
-        suggestions.navigate("n", key(KeyCode::Tab), 30);
-        assert_eq!(suggestions.resolve("n"), Some((Command::NewDirectory, "")));
-        suggestions.navigate("n", key(KeyCode::BackTab), 30);
-        assert_eq!(suggestions.resolve("n"), Some((Command::NewFile, "")));
-        suggestions.navigate("", key(KeyCode::Right), 32);
-        assert_eq!(suggestions.selected, 4);
-        suggestions.navigate("", key(KeyCode::Right), 32);
-        assert_eq!(suggestions.selected, 4);
-        suggestions.navigate("", key(KeyCode::Left), 32);
-        assert_eq!(suggestions.selected, 0);
-        suggestions.navigate("", key(KeyCode::Up), 30);
-        assert_eq!(suggestions.selected, 7);
-        suggestions.navigate("", key(KeyCode::Down), 30);
-        assert_eq!(suggestions.selected, 0);
-        suggestions.navigate("unknown", key(KeyCode::BackTab), 30);
-        assert_eq!(suggestions.selected, 0);
-    }
-
-    #[test]
-    fn selection_stays_visible() -> Result<()> {
-        let mut suggestions = Suggestions::default();
-        suggestions.navigate("", KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), 20);
-        let mut terminal = Terminal::new(TestBackend::new(20, 4))?;
-        terminal.draw(|frame| suggestions.render(frame, "", frame.area()))?;
-        let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(2, 2)].symbol(), ":");
-        assert_eq!(buffer[(2, 2)].bg, ui::HIGHLIGHT.bg.unwrap());
-        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
-        assert!(text.contains(":sh"));
+    fn selection_survives_small_terminals() -> Result<()> {
+        let mut commands = Commands::default();
+        commands.open("new".into());
+        commands.edit(key(KeyCode::Up));
+        for (width, height) in [(18, 4), (1, 1), (0, 0)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height))?;
+            terminal.draw(|frame| commands.render(frame, frame.area()))?;
+            if width == 18 {
+                let buffer = terminal.backend().buffer();
+                let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+                assert!(text.contains("new-file"));
+                assert_eq!(buffer[(1, 2)].bg, ui::HIGHLIGHT.bg.unwrap());
+            }
+        }
         Ok(())
     }
 }

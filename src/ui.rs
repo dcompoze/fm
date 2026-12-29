@@ -41,15 +41,12 @@ pub fn tail(text: &str, width: usize) -> String {
     format!("…{}", &text[start..])
 }
 
-pub fn centered(area: Rect, width: u16, height: u16) -> Rect {
-    let width = width.min(area.width);
-    let height = height.min(area.height);
-    Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
-        width,
-        height,
-    )
+pub const COLUMN_GAP: usize = 2;
+
+pub fn column_widths<'a>(rows: impl Iterator<Item = (&'a str, &'a str)>) -> (usize, usize) {
+    rows.fold((0, 0), |(left, right), (name, description)| {
+        (left.max(name.width()), right.max(description.width()))
+    })
 }
 
 pub struct Areas {
@@ -61,11 +58,12 @@ pub struct Areas {
 
 pub fn layout(area: Rect) -> Areas {
     let [body, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
-    let tree = window().inner(body);
-    let modal = if tree.width < 12 || tree.height < 4 {
+    let tree = window().padding(Padding::horizontal(1)).inner(body);
+    let inner = window().inner(body);
+    let modal = if inner.height < 4 || inner.width < 12 {
         body
     } else {
-        tree
+        inner
     };
     Areas {
         body,
@@ -80,22 +78,55 @@ pub fn window() -> Block<'static> {
         .title_style(BASE)
         .style(BASE)
         .border_style(BORDER)
-        .padding(Padding::horizontal(1))
 }
 
-pub fn popup(frame: &mut Frame, area: Rect, title: &str) -> Rect {
-    let block = window().title(format!(" {title} "));
-    let inner = block.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
-    inner
+pub struct Popup {
+    pub area: Rect,
+    pub inner: Rect,
+    title: &'static str,
+}
+
+impl Popup {
+    pub fn new(available: Rect, title: &'static str, columns: usize, rows: usize) -> Self {
+        fn fit(requested: usize, minimum: u16, available: u16) -> u16 {
+            if available < minimum + 2 {
+                available
+            } else {
+                requested.clamp(minimum as usize, (available - 2) as usize) as u16
+            }
+        }
+
+        let width = fit(columns.max(title.width()) + 4, 32, available.width);
+        let height = fit(rows + 2, 6, available.height);
+        let area = Rect::new(
+            available.x + (available.width - width) / 2,
+            available.y + (available.height - height).div_ceil(2),
+            width,
+            height,
+        );
+        let inner = if height < 3 || width < 3 {
+            area
+        } else if usize::from(width) >= columns + 4 {
+            window().padding(Padding::horizontal(1)).inner(area)
+        } else {
+            window().inner(area)
+        };
+        Self { area, inner, title }
+    }
+
+    pub fn draw(&self, frame: &mut Frame) {
+        frame.render_widget(Clear, self.area);
+        if self.inner != self.area {
+            frame.render_widget(window().title(format!(" {} ", self.title)), self.area);
+        }
+    }
 }
 
 pub fn placeholder(frame: &mut Frame, area: Rect, text: &str) {
-    frame.render_widget(
-        Line::styled(text, MUTED).centered(),
-        centered(area, area.width, 1),
-    );
+    if !area.is_empty() {
+        let row = Rect::new(area.x, area.y + area.height / 2, area.width, 1);
+        frame.render_widget(Line::styled(text, MUTED).centered(), row);
+    }
 }
 
 pub struct Breadcrumbs<'a> {

@@ -352,9 +352,7 @@ async fn main() -> Result<()> {
                         app.help.open();
                     }
                     (KeyCode::Char('f'), KeyModifiers::NONE) => {
-                        if let Err(error) = app.search_all() {
-                            app.failure("The search failed.", error);
-                        }
+                        app.run_command(InputCommand::Find, "")?;
                     }
                     (KeyCode::Char('D'), KeyModifiers::SHIFT) => {
                         app.drag_and_drop();

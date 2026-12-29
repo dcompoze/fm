@@ -36,7 +36,7 @@ This is a list of features and design decisions for `fm`:
 
 - Can be used as a file picker (I use it with `xdg-desktop-portal` to select files).
 
-- Makes use of unicode icons which can be configured for each file type.
+- Supports optional Unicode icons for each file type.
 
 - Mouse integration for scrolling, navigating directories and opening files.
 
@@ -45,6 +45,8 @@ This is a list of features and design decisions for `fm`:
 The file manager can be configured using a configuration file typically located in `$XDG_CONFIG_HOME/fm/config.toml`.
 
 A sample configuration file can be found in `desktop/config.toml` in this repository.
+
+File and directory icons are hidden by default. Set `icons = true` above the first TOML section to show them.
 
 ## Navigation
 
@@ -94,11 +96,14 @@ The status bar shows Git information and the current position. Symlinks show the
 
 ## Commands
 
-Type to filter commands. Use Tab, Shift-Tab, the arrow keys, or the mouse wheel to select a command. Press Enter or click a command to run it. Ctrl+U clears the input. Esc closes the popup.
+Press `:` and type part of a command name or description. Use Up, Down, or the mouse wheel to select a row. Tab or a click completes the command. Enter runs it or prompts for an argument.
+
+Use Left, Right, Home, and End to move the cursor. Ctrl+U clears the input. Esc closes the modal.
 
 | Command | Description |
 |:--|:--|
-| `new-file <name>` | Create a new file with the specified name |
-| `new-dir <name>` | Create a new directory with the specified name |
+| `new-file <name>` | Create a file |
+| `new-dir <name>` | Create a directory |
+| `search <text>` | Search the current file list |
+| `sh <command>` | Run a shell command |
 | `quit` | Quit |
-

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use anyhow::Result;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::{CrosstermBackend, TestBackend};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
@@ -107,6 +108,7 @@ fn status_fits_narrow_terminals() -> Result<()> {
 #[test]
 fn command_actions_share_prompts() -> Result<()> {
     with_application(|app| {
+        let enter = || Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         for command in [
             Command::NewFile,
             Command::NewDirectory,
@@ -114,15 +116,14 @@ fn command_actions_share_prompts() -> Result<()> {
             Command::Shell,
         ] {
             app.run_command(command, "")?;
+            app.command_event(enter())?;
             assert!(app.commands.visible);
-            assert_eq!(app.commands.input, format!("{} ", command.name()));
-            let input = app.commands.input.clone();
-            let (resolved, argument) = app.commands.suggestions.resolve(&input).unwrap();
-            assert_eq!(resolved, command);
-            app.run_command(resolved, argument)?;
-            assert_eq!(app.commands.input, input);
         }
-        app.run_command(Command::Search, "file-12")?;
+        app.commands.open("current file list".into());
+        app.command_event(enter())?;
+        assert!(app.commands.visible);
+        app.command_event(Event::Paste("file-12".into()))?;
+        app.command_event(enter())?;
         assert_eq!(app.list_state.selected(), Some(12));
         assert!(!app.commands.visible);
         Ok(())

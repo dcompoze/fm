@@ -48,9 +48,10 @@ const HOTKEYS: &[(&str, &str)] = &[
     ("q", "Quit"),
     ("Shift+q", "Quit and change directory"),
     ("?", "Show hotkeys"),
-    ("Tab, Down", "Next command suggestion"),
+    ("Tab", "Complete command"),
+    ("Down", "Next command suggestion"),
     ("S-Tab, Up", "Previous command suggestion"),
-    ("Left, Right", "Command column"),
+    ("Left, Right", "Move input cursor"),
     ("Enter", "Run selected command"),
     ("Ctrl+u", "Clear command input"),
     ("Esc", "Close popup"),
@@ -96,26 +97,37 @@ impl Help {
     }
 
     pub fn render(&mut self, frame: &mut Frame<'_>, size: Rect) {
-        let columns = if size.width >= 98 { 2 } else { 1 };
+        let (key_width, description_width) = ui::column_widths(HOTKEYS.iter().copied());
+        let column_width = key_width + ui::COLUMN_GAP + description_width;
+        let double = column_width * 2 + ui::COLUMN_GAP;
+        let (columns, width) = if usize::from(size.width) >= double + 4 {
+            (2, double)
+        } else {
+            (1, column_width)
+        };
         let rows = HOTKEYS.len().div_ceil(columns);
-        let area = ui::centered(size, columns as u16 * 47 + 4, rows as u16 + 2);
-        let inner = ui::popup(frame, area, "Hotkeys");
+        let popup = ui::Popup::new(size, "Hotkeys", width, rows);
+        popup.draw(frame);
+        let inner = popup.inner;
         let visible_rows = inner.height as usize;
         self.offset = self.offset.min(rows.saturating_sub(visible_rows));
-        let column_width = inner.width / columns as u16;
+        let gap = ui::COLUMN_GAP as u16;
+        let column_width = (inner.width.saturating_add(gap) / columns as u16).saturating_sub(gap);
+        let label_width = key_width.min(column_width as usize / 2);
         for column in 0..columns {
             let lines: Vec<Line> = (self.offset..rows)
                 .take(visible_rows)
                 .filter_map(|row| HOTKEYS.get(column * rows + row))
                 .map(|(keys, action)| {
                     Line::from(vec![
-                        Span::styled(format!("{keys:<12}"), ui::ACCENT),
+                        Span::styled(format!("{keys:<label_width$.label_width$}"), ui::ACCENT),
+                        Span::raw(" ".repeat(ui::COLUMN_GAP)),
                         Span::raw(*action),
                     ])
                 })
                 .collect();
             let area = Rect::new(
-                inner.x + column as u16 * column_width,
+                inner.x + column as u16 * (column_width + gap),
                 inner.y,
                 column_width,
                 visible_rows as u16,

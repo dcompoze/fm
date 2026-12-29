@@ -243,11 +243,22 @@ impl<'a> Application<'a> {
         self.commands.close();
         match command {
             Command::Copy => self.cmd_cp(),
+            Command::Find => {
+                if let Err(error) = self.search_all() {
+                    self.failure("The search failed.", error);
+                }
+            }
+            Command::Hidden => self.toggle_hidden(),
+            Command::Hotkeys => self.help.open(),
             Command::Move => self.cmd_mv(),
             Command::NewDirectory => self.new_dir(argument.to_owned()),
             Command::NewFile => self.new_file(argument.to_owned()),
+            Command::Open => self.open(),
             Command::Path => self.cmd_path(),
+            Command::Preview => self.preview(),
             Command::Quit => self.quit()?,
+            Command::Refresh => self.refresh(),
+            Command::Rename => self.rename(),
             Command::Search => self.search(argument.to_owned()),
             Command::Shell => self.cmd_shell(argument.to_owned()),
         }
@@ -352,12 +363,14 @@ impl<'a> Application<'a> {
                     .ok_or(anyhow!("invalid path"))?
                     .to_string_lossy();
 
-                // Use FileType enum to determine styling
                 let file_type = FileType::from_file(descendant, git_modules);
                 let color = file_type.color();
-                let icon = file_type.icon(config);
-
-                let item_text = format!("{}  {}", icon, ui::clean(&item_name));
+                let name = ui::clean(&item_name);
+                let item_text = if config.icons {
+                    format!("{}  {name}", file_type.icon(config))
+                } else {
+                    name
+                };
                 let item_pad_width = frame_width.saturating_sub(
                     item_text.width()
                         + indent_span.width()

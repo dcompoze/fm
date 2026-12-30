@@ -218,7 +218,7 @@ impl<'a> Application<'a> {
             frame.render_widget(window, areas.body);
             frame.render_widget(status, areas.status);
             if files.is_empty() {
-                ui::placeholder(frame, areas.tree, "Empty directory", tui.theme.hint);
+                ui::placeholder(frame, areas.tree, "No files", tui.theme.hint);
             } else {
                 let list = List::new(files)
                     .style(tui.theme.background)

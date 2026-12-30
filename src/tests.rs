@@ -100,7 +100,7 @@ fn status_fits_narrow_terminals() -> Result<()> {
                 18 => assert_eq!(original, "type: file  1/40"),
                 80 => {
                     assert!(original.starts_with("type: file "));
-                    assert!(original.ends_with(" item: 1/40"));
+                    assert!(original.ends_with(" items: 1/40"));
                     assert_eq!(message, "File creation failed.");
                 }
                 _ => {}
@@ -142,19 +142,23 @@ fn breadcrumbs_preserve_the_active_directory() -> Result<()> {
     let path = PathBuf::from("/home/admin/Documents");
     for (width, title) in [
         (80, " home · admin · Documents "),
+        (24, " Documents "),
         (14, " Documents "),
         (10, " …ments "),
     ] {
         let mut terminal = Terminal::new(TestBackend::new(width, 6))?;
         let areas = ui::layout(terminal.get_frame().area(), &config.tui);
-        let header = ui::breadcrumbs(&path, areas.body, &config);
-        assert_eq!(header.line.to_string(), title);
+        let header = ui::header(&path, "Storage", areas.body, &config);
         assert_eq!(areas.tree, Rect::new(2, 1, width - 4, 3));
         assert_eq!(areas.status, Rect::new(0, 5, width, 1));
-        terminal.draw(|frame| {
-            frame.render_widget(ui::window(&config.tui).title(header.line), areas.body)
-        })?;
+        terminal.draw(|frame| frame.render_widget(header.window, areas.body))?;
         let buffer = terminal.backend().buffer();
+        let row: String = buffer.content[..usize::from(width)]
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(row.ends_with(&format!("{title}┐")), "{row}");
+        assert_eq!(row.starts_with("┌ Storage "), width >= 24);
         assert_eq!(buffer[(0, 0)].symbol(), "┌");
         assert_eq!(buffer[(width - 1, 4)].symbol(), "┘");
         let (columns, dir) = header.targets.last().unwrap();
@@ -163,10 +167,10 @@ fn breadcrumbs_preserve_the_active_directory() -> Result<()> {
         assert_eq!(active.fg, Color::Blue);
         assert_eq!(active.bg, Color::Reset);
         if width == 80 {
-            assert_eq!(header.targets[1], (9..14, path.parent().unwrap()));
-            assert_eq!(buffer[(9, 0)].symbol(), "a");
-            assert_eq!(Some(buffer[(2, 0)].fg), config.tui.theme.tabs.fg);
-            assert_eq!(Some(buffer[(9, 0)].fg), config.tui.theme.tabs.fg);
+            assert_eq!(header.targets[1], (61..66, path.parent().unwrap()));
+            assert_eq!(buffer[(61, 0)].symbol(), "a");
+            assert_eq!(Some(buffer[(54, 0)].fg), config.tui.theme.tabs.fg);
+            assert_eq!(Some(buffer[(61, 0)].fg), config.tui.theme.tabs.fg);
         }
     }
     Ok(())
@@ -216,7 +220,7 @@ style = "source"
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(status.starts_with(" item: 1/40"));
+        assert!(status.starts_with(" items: 1/40"));
         assert_eq!(status.find("type: file"), Some(25));
         assert!(status.ends_with("marked: 1 "));
         Ok(())

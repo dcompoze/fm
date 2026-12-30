@@ -1,5 +1,6 @@
 use std::fs::OpenOptions;
 use std::io::{Cursor, Write};
+use std::os::unix::fs::MetadataExt;
 use std::sync::mpsc;
 use std::thread::sleep;
 use std::time::Duration;
@@ -26,7 +27,7 @@ use status::Repository;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream as TokioUnixStream;
 use tokio::sync::mpsc as tokio_mpsc;
-use tokio::task;
+use tokio::task::{self, JoinSet};
 
 mod application;
 mod commands;
@@ -194,6 +195,7 @@ async fn main() -> Result<()> {
     });
     app.update_status();
     let show_format = app.configuration.status.shows_format();
+    let mut devices = JoinSet::new();
     loop {
         app.reconnect_clipboard_if_due();
         let wait = app
@@ -201,6 +203,13 @@ async fn main() -> Result<()> {
             .into_iter()
             .chain(app.clipboard_reconnect_wait())
             .min();
+        let id = app.files.metadata.dev();
+        app.devices.entry(id).or_insert_with(|| {
+            let mut command = app.configuration.programs.device.command();
+            command.arg(&app.files.path);
+            devices.spawn_blocking(move || (id, status::device_name(command)));
+            String::new()
+        });
         app.draw()?;
 
         let event = tokio::select! {
@@ -210,6 +219,10 @@ async fn main() -> Result<()> {
                     Some(Err(error)) => return Err(error.into()),
                     None => break,
                 }
+            }
+            Some(Ok((id, name))) = devices.join_next() => {
+                app.devices.insert(id, name);
+                continue;
             }
             Some(()) = app.formats.update(&app.files, app.list_state.selected()), if show_format => continue,
             notification = clipboard_notifications.recv() => {

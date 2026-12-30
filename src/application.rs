@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::io::{Cursor, ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -26,6 +26,7 @@ use fm::clipboard::{
 use log::{error, info};
 use prost::Message;
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState};
 use ratatui::Terminal;
@@ -112,6 +113,7 @@ pub struct Application<'a> {
     pub help: Help,
     pub status: Repository,
     pub formats: FormatCache,
+    pub devices: HashMap<u64, String>,
     pub notice: Option<Notice>,
     pub updater: Sender<PathBuf>,
     clipboard: ClipboardState,
@@ -142,6 +144,7 @@ impl<'a> Application<'a> {
             help: Help::default(),
             status: Repository::default(),
             formats: FormatCache::default(),
+            devices: HashMap::new(),
             notice: None,
             updater: sender,
             clipboard: ClipboardState::default(),
@@ -196,15 +199,23 @@ impl<'a> Application<'a> {
         Ok(())
     }
 
+    fn header(&self, body: Rect) -> ui::Header<'_> {
+        let device = self
+            .devices
+            .get(&self.files.metadata.dev())
+            .map_or("", String::as_str);
+        ui::header(&self.files.path, device, body, &self.configuration)
+    }
+
     pub fn draw(&mut self) -> Result<(), Error> {
         self.terminal.autoresize()?;
         let areas = ui::layout(self.terminal.get_frame().area(), &self.configuration.tui);
         let files = self.item_list(usize::from(areas.tree.width))?;
-        let title = ui::breadcrumbs(&self.files.path, areas.body, &self.configuration).line;
+        let window = self.header(areas.body).window;
         let status = self.statusbar(usize::from(areas.status.width));
         let tui = &self.configuration.tui;
         self.terminal.draw(|frame| {
-            frame.render_widget(ui::window(tui).title(title), areas.body);
+            frame.render_widget(window, areas.body);
             frame.render_widget(status, areas.status);
             if files.is_empty() {
                 ui::placeholder(frame, areas.tree, "Empty directory", tui.theme.hint);
@@ -313,7 +324,7 @@ impl<'a> Application<'a> {
         {
             match mouse.kind {
                 MouseEventKind::Down(Left) => {
-                    let header = ui::breadcrumbs(&self.files.path, body, &self.configuration);
+                    let header = self.header(body);
                     if let Some((_, path)) = header
                         .targets
                         .into_iter()

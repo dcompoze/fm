@@ -29,6 +29,34 @@ fn output(root: &Path, mut program: Command) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+pub fn device_name(mut command: Command) -> String {
+    let Ok(result) = command.output() else {
+        return "unknown".into();
+    };
+    if !result.status.success() {
+        return "unknown".into();
+    }
+    let text = String::from_utf8_lossy(&result.stdout);
+    device_identifier(text.trim())
+}
+
+fn device_identifier(text: &str) -> String {
+    let (source, label) = text.split_once(' ').unwrap_or((text, ""));
+    let name = source.rsplit('/').next().unwrap_or_default();
+    let valid = |word: &str| {
+        !matches!(word, "" | "-")
+            && !word.contains(['\\', '/'])
+            && !word.chars().any(|c| c.is_control() || c.is_whitespace())
+    };
+    if valid(label) && label.width() <= 16 {
+        label.into()
+    } else if valid(name) {
+        ui::tail(name, 16)
+    } else {
+        "unknown".into()
+    }
+}
+
 impl Repository {
     pub fn load(root: &Path, programs: &Programs) -> Self {
         let (branch, changes) = if let Some(text) = output(root, programs.git_status.command()) {
@@ -192,7 +220,13 @@ impl Application<'_> {
                 };
                 line.spans
                     .push(Span::styled(format!("{separator}{label}"), theme.hint));
-                line.spans.push(Span::raw(text));
+                let value = match key {
+                    Field::Branch => Span::styled(text, theme.branch),
+                    Field::Changes => Span::styled(text, theme.changes),
+                    Field::Modules => Span::styled(text, theme.modules),
+                    _ => Span::raw(text),
+                };
+                line.spans.push(value);
             }
             line
         };
@@ -210,7 +244,22 @@ impl Application<'_> {
             }
             _ => 0,
         };
-        let right = group(&fields(&layout.right), available.saturating_sub(reserved));
+        let right_fields = fields(&layout.right);
+        let (details, anchor) = match right_fields.last() {
+            Some((Field::Item, _)) => right_fields.split_at(right_fields.len() - 1),
+            _ => (&[][..], right_fields.as_slice()),
+        };
+        let mut right = group(anchor, available.saturating_sub(reserved));
+        if !details.is_empty() && right.width() > 0 {
+            let room = available.saturating_sub(right.width() + 2);
+            let left_width = group(&left, room).width();
+            let mut prefix = group(details, room.saturating_sub(left_width + gap.width()));
+            if !prefix.spans.is_empty() {
+                prefix.spans.push(Span::styled(gap.clone(), theme.hint));
+                prefix.spans.append(&mut right.spans);
+                right = prefix;
+            }
+        }
         let edge = right.width().max(reserved.saturating_sub(2));
         let center = group(
             &fields(&layout.center),
@@ -248,6 +297,21 @@ pub struct Status {
 }
 
 impl Status {
+    pub fn migrate_layout(&mut self) {
+        use Field::*;
+        if self.left
+            == [
+                Type, Format, Marked, Copied, Cut, Hidden, Branch, Changes, Modules, Lines, Commits,
+            ]
+            && self.center.is_empty()
+            && self.right == [Item]
+        {
+            let mut git = self.left.split_off(6);
+            git.append(&mut self.right);
+            self.right = git;
+        }
+    }
+
     pub fn shows_format(&self) -> bool {
         [&self.left, &self.center, &self.right]
             .iter()
@@ -273,7 +337,7 @@ enum Field {
     Lines,
     #[serde(alias = "commit_count")]
     Commits,
-    #[serde(alias = "item_count")]
+    #[serde(rename = "items", alias = "item", alias = "item_count")]
     Item,
 }
 
@@ -291,7 +355,25 @@ impl Field {
             Self::Modules => "modules",
             Self::Lines => "lines",
             Self::Commits => "commits",
-            Self::Item => "item",
+            Self::Item => "items",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::device_identifier;
+
+    #[test]
+    fn short_labels_identify_devices() {
+        for (input, expected) in [
+            ("/dev/nvme0n1p2 Storage", "Storage"),
+            (r"/dev/sdb1 My\x20Drive", "sdb1"),
+            ("/dev/mapper/data", "data"),
+            ("tmpfs", "tmpfs"),
+            ("", "unknown"),
+        ] {
+            assert_eq!(device_identifier(input), expected);
         }
     }
 }

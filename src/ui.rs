@@ -146,45 +146,42 @@ pub fn placeholder(frame: &mut Frame, area: Rect, text: &str, style: Style) {
     }
 }
 
-pub struct Breadcrumbs<'a> {
-    pub line: Line<'static>,
+pub struct Header<'a> {
+    pub window: Block<'static>,
     pub targets: Vec<(Range<usize>, &'a Path)>,
 }
 
-pub fn breadcrumbs<'a>(path: &'a Path, body: Rect, config: &Config) -> Breadcrumbs<'a> {
+pub fn header<'a>(path: &'a Path, device: &str, body: Rect, config: &Config) -> Header<'a> {
     let theme = &config.tui.theme;
     let separator = config.separator(config.path_line_spacing);
-    let width = body.width.saturating_sub(2);
+    let width = usize::from(body.width.saturating_sub(2));
     let margin = usize::from(width > 2);
-    let available = usize::from(width) - margin * 2;
-    let mut parts = Vec::new();
-    let mut used = 0;
-    for dir in path.ancestors() {
+    let mut available = width - margin * 2;
+    let active = path
+        .file_name()
+        .map_or_else(|| "/".into(), |name| clean(&name.to_string_lossy()));
+    let mut window = window(&config.tui);
+    let device_width = device.width() + 3;
+    if !device.is_empty() && device_width + active.width().min(12) <= available {
+        window = window.title(Line::styled(format!(" {device} "), theme.device));
+        available -= device_width;
+    }
+    let active = tail(&active, available);
+    let mut used = active.width();
+    let mut parts = vec![(path, active)];
+    for dir in path.ancestors().skip(1) {
         let Some(name) = dir.file_name() else { break };
         let name = clean(&name.to_string_lossy());
-        let name = if dir == path {
-            tail(&name, available)
-        } else {
-            name
-        };
-        let next = used
-            + name.width()
-            + if parts.is_empty() {
-                0
-            } else {
-                separator.width()
-            };
-        if !parts.is_empty() && next > available {
+        let next = used + separator.width() + name.width();
+        if next > available {
             break;
         }
         parts.push((dir, name));
         used = next;
     }
-    if parts.is_empty() {
-        parts.push((path, "/".into()));
-    }
-    let mut line = Line::default();
+    let mut line = Line::default().right_aligned();
     let mut targets = Vec::new();
+    let origin = usize::from(body.x) + 1 + width - used - margin * 2;
     if margin > 0 {
         line.spans.push(Span::raw(" "));
     }
@@ -192,7 +189,7 @@ pub fn breadcrumbs<'a>(path: &'a Path, body: Rect, config: &Config) -> Breadcrum
         if i > 0 {
             line.spans.push(Span::styled(separator.clone(), theme.tabs));
         }
-        let start = usize::from(body.x) + 1 + line.width();
+        let start = origin + line.width();
         let style = if dir == path {
             theme.active_tab
         } else {
@@ -204,5 +201,8 @@ pub fn breadcrumbs<'a>(path: &'a Path, body: Rect, config: &Config) -> Breadcrum
     if margin > 0 {
         line.spans.push(Span::raw(" "));
     }
-    Breadcrumbs { line, targets }
+    Header {
+        window: window.title(line),
+        targets,
+    }
 }

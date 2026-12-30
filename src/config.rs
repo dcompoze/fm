@@ -99,6 +99,7 @@ impl Program {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Programs {
+    pub device: Program,
     pub open: Program,
     pub edit: Program,
     pub edit_window: Program,
@@ -198,6 +199,7 @@ impl Config {
             migrate_status(status);
         }
         let mut config: Self = table.try_into()?;
+        config.status.migrate_layout();
         let tui = &config.tui;
         ensure!(
             tui.message_seconds > 0 && tui.alert_seconds > 0,

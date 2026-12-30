@@ -10,9 +10,9 @@ path_line_spacing = 2
 status_line_spacing = 2
 
 [status]
-left = ["type", "format", "marked", "copied", "cut", "hidden", "branch", "changes", "modules", "lines", "commits"]
+left = ["type", "format", "marked", "copied", "cut", "hidden"]
 center = []
-right = ["item"]
+right = ["branch", "changes", "modules", "lines", "commits", "items"]
 
 [tui]
 rounded_borders = false
@@ -31,6 +31,10 @@ command_rows = 24
 "ui.tabs.active" = { fg = "blue" }
 "ui.window.title" = { fg = "foreground" }
 "ui.statusline" = { fg = "foreground", bg = "background" }
+"ui.device" = { fg = "foreground" }
+"git.branch" = { fg = "green" }
+"git.changes" = { fg = "yellow" }
+"git.modules" = { fg = "cyan" }
 "ui.command" = { fg = "foreground", bg = "background" }
 "ui.popup" = { fg = "foreground", bg = "background" }
 "ui.highlight" = { bg = "highlight" }
@@ -140,6 +144,7 @@ up = ["l", "Up"]
 down = ["k", "Down"]
 
 [programs]
+device = ["findmnt", "--raw", "--noheadings", "--nofsroot", "--output", "SOURCE,LABEL", "--target"]
 open = ["fm-open"]
 edit = ["vim"]
 edit_window = ["window-edit"]

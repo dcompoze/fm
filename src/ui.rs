@@ -162,16 +162,11 @@ pub fn header<'a>(path: &'a Path, device: &str, body: Rect, config: &Config) -> 
         .map_or_else(|| "/".into(), |name| clean(&name.to_string_lossy()));
     let active = tail(&active, available);
     let mut used = active.width();
-    let device_width = device.width() + separator.width();
-    let show_device = !device.is_empty() && used + device_width <= available;
-    if show_device {
-        used += device_width;
-    }
     let mut window = window(&config.tui);
-    let title_width = active.width() + 3;
-    if title_width + used <= available {
-        window = window.title(format!(" {active} "));
-        available -= title_width;
+    let device_width = device.width() + 3;
+    if !device.is_empty() && used + device_width <= available {
+        available -= device_width;
+        window = window.title(Line::styled(format!(" {device} "), theme.device).right_aligned());
     }
     let mut parts = vec![(path, active)];
     for dir in path.ancestors().skip(1) {
@@ -184,22 +179,16 @@ pub fn header<'a>(path: &'a Path, device: &str, body: Rect, config: &Config) -> 
         parts.push((dir, name));
         used = next;
     }
-    let mut line = Line::default().right_aligned();
+    let mut line = Line::default();
     let mut targets = Vec::new();
-    let origin = usize::from(body.x) + 1 + width - used - margin * 2;
     if margin > 0 {
         line.spans.push(Span::raw(" "));
-    }
-    if show_device {
-        line.spans
-            .push(Span::styled(device.to_owned(), theme.device));
-        line.spans.push(Span::styled(separator.clone(), theme.tabs));
     }
     for (i, (dir, name)) in parts.into_iter().rev().enumerate() {
         if i > 0 {
             line.spans.push(Span::styled(separator.clone(), theme.tabs));
         }
-        let start = origin + line.width();
+        let start = usize::from(body.x) + 1 + line.width();
         let style = if dir == path {
             theme.active_tab
         } else {

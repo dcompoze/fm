@@ -44,9 +44,9 @@ command_rows = 24
 "ui.guide" = { fg = "guide" }
 "ui.copied" = { fg = "yellow" }
 "ui.cut" = { fg = "red" }
-success = { fg = "foreground" }
-warning = { fg = "warning" }
-error = { fg = "error" }
+info = { fg = "muted" }
+warning = { fg = "yellow" }
+error = { fg = "red" }
 "file.regular" = { fg = "foreground" }
 "file.directory" = { fg = "blue" }
 "file.module" = { fg = "cyan" }
@@ -66,8 +66,6 @@ highlight = "#272a2d"
 muted = "#a7acb3"
 guide = "#35393e"
 accent = "#9bedfd"
-warning = "#fcdd7d"
-error = "#fc7d7d"
 blue = "blue"
 cyan = "cyan"
 green = "green"

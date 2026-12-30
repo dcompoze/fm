@@ -54,7 +54,7 @@ Use `fm --config ./config.toml` to load a different file. Repeat `--override` fo
 
 ## Navigation
 
-The top left shows the current directory. The breadcrumbs on the right show the device in green, parent directories in gray and the current directory in blue. Click a parent to change the tree root.
+The breadcrumbs on the left show parent directories in gray and the current directory in blue. Click a parent to change the tree root. The device name appears in green on the right.
 
 The status bar shows the file type and format on the left. Git information appears before the item position on the right. For regular files, `fm` checks the contents first, then uses the filename extension or `unknown`. Errors and warnings replace the status bar for 5 seconds.
 

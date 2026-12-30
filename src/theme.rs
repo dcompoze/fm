@@ -76,7 +76,7 @@ pub struct Theme {
     pub guide: Style,
     pub copied: Style,
     pub cut: Style,
-    pub success: Style,
+    pub info: Style,
     pub warning: Style,
     pub error: Style,
     pub regular: Style,
@@ -90,7 +90,7 @@ pub struct Theme {
 impl TryFrom<Definition> for Theme {
     type Error = anyhow::Error;
 
-    fn try_from(definition: Definition) -> Result<Self> {
+    fn try_from(mut definition: Definition) -> Result<Self> {
         let mut palette = BTreeMap::new();
         for (name, value) in definition.palette {
             let color = value
@@ -99,6 +99,7 @@ impl TryFrom<Definition> for Theme {
             palette.insert(name, color);
         }
         let mut styles = BTreeMap::new();
+        definition.styles.remove("success");
         for (name, entry) in definition.styles {
             let style = entry
                 .resolve(&palette)
@@ -137,7 +138,7 @@ impl TryFrom<Definition> for Theme {
             guide: get("ui.guide")?,
             copied: get("ui.copied")?,
             cut: get("ui.cut")?,
-            success: get("success")?,
+            info: get("info")?,
             warning: get("warning")?,
             error: get("error")?,
             regular: get("file.regular")?,

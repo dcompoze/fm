@@ -112,6 +112,31 @@ fn status_fits_narrow_terminals() -> Result<()> {
 }
 
 #[test]
+fn notices_replace_status_with_one_sentence() -> Result<()> {
+    with_application(|app| {
+        let mut terminal = Terminal::new(TestBackend::new(80, 1))?;
+        let mut check = |app: &Application<'_>, text: &str, color: Color| -> Result<()> {
+            terminal.draw(|frame| frame.render_widget(app.statusbar(80), frame.area()))?;
+            let cells = &terminal.backend().buffer().content;
+            let row: String = cells.iter().map(|cell| cell.symbol()).collect();
+            assert_eq!(row.trim(), text);
+            assert!(cells[1..=text.len()].iter().all(|cell| cell.fg == color));
+            Ok(())
+        };
+        app.clipboard_restored();
+        check(
+            app,
+            "The shared clipboard is back online.",
+            Color::Rgb(0xa7, 0xac, 0xb3),
+        )?;
+        app.clipboard_disconnected();
+        check(app, "The shared clipboard is offline.", Color::Yellow)?;
+        app.failure("File creation failed.", "Helper exited with code 1.");
+        check(app, "File creation failed.", Color::Red)
+    })
+}
+
+#[test]
 fn command_actions_share_prompts() -> Result<()> {
     with_application(|app| {
         let enter = || Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -141,9 +166,9 @@ fn breadcrumbs_preserve_the_active_directory() -> Result<()> {
     let config = Config::parse("", &[])?;
     let path = PathBuf::from("/home/admin/Documents");
     for (width, title) in [
-        (80, " Storage · home · admin · Documents "),
-        (40, " Storage · Documents "),
-        (25, " Storage · Documents "),
+        (80, " home · admin · Documents "),
+        (32, " admin · Documents "),
+        (23, " Documents "),
         (14, " Documents "),
         (10, " …ments "),
     ] {
@@ -158,8 +183,9 @@ fn breadcrumbs_preserve_the_active_directory() -> Result<()> {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(row.ends_with(&format!("{title}┐")), "{row}");
-        assert_eq!(row.starts_with("┌ Documents "), width >= 35);
+        assert!(row.starts_with(&format!("┌{title}")), "{row}");
+        assert_eq!(row.ends_with(" Storage ┐"), width >= 23);
+        assert!(row.matches("Documents").count() <= 1);
         assert_eq!(buffer[(0, 0)].symbol(), "┌");
         assert_eq!(buffer[(width - 1, 4)].symbol(), "┘");
         let (columns, dir) = header.targets.last().unwrap();
@@ -168,12 +194,11 @@ fn breadcrumbs_preserve_the_active_directory() -> Result<()> {
         assert_eq!(active.fg, Color::Blue);
         assert_eq!(active.bg, Color::Reset);
         if width == 80 {
-            assert_eq!(buffer[(2, 0)].fg, Color::Reset);
-            assert_eq!(buffer[(44, 0)].fg, Color::Green);
-            assert_eq!(header.targets[1], (61..66, path.parent().unwrap()));
-            assert_eq!(buffer[(61, 0)].symbol(), "a");
-            assert_eq!(Some(buffer[(54, 0)].fg), config.tui.theme.tabs.fg);
-            assert_eq!(Some(buffer[(61, 0)].fg), config.tui.theme.tabs.fg);
+            assert_eq!(buffer[(71, 0)].fg, Color::Green);
+            assert_eq!(header.targets[1], (9..14, path.parent().unwrap()));
+            assert_eq!(buffer[(9, 0)].symbol(), "a");
+            assert_eq!(Some(buffer[(2, 0)].fg), config.tui.theme.tabs.fg);
+            assert_eq!(Some(buffer[(9, 0)].fg), config.tui.theme.tabs.fg);
         }
     }
     Ok(())

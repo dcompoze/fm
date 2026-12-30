@@ -153,7 +153,7 @@ impl Application<'_> {
         let theme = &config.tui.theme;
         if let Some(notice) = &self.notice {
             let style = match notice.level {
-                Level::Info => theme.success,
+                Level::Info => theme.info,
                 Level::Warning => theme.warning,
                 Level::Error => theme.error,
             };

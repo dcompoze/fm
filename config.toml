@@ -10,7 +10,7 @@ path_line_spacing = 2
 status_line_spacing = 2
 
 [status]
-left = ["type", "target", "links", "inode", "marked", "copied", "cut", "hidden", "branch", "changes", "modules", "lines", "commits"]
+left = ["type", "format", "marked", "copied", "cut", "hidden", "branch", "changes", "modules", "lines", "commits"]
 center = []
 right = ["item"]
 

@@ -56,7 +56,7 @@ Use `fm --config ./config.toml` to load a different file. Repeat `--override` fo
 
 Click a breadcrumb in the top border to change the tree root. The current directory is blue.
 
-The status bar starts with the selected item's filesystem type and shows Git information and the current position. Symlinks show their target. Hard-linked files show the link count and inode. Errors and warnings replace the status bar for 5 seconds.
+The status bar shows the filesystem type, file format, Git information and current position. For regular files, `fm` checks the contents first, then uses the filename extension or `unknown`. Errors and warnings replace the status bar for 5 seconds.
 
 ## Keybindings
 

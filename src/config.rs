@@ -138,6 +138,37 @@ fn merge(base: &mut Table, overrides: Table) {
     }
 }
 
+fn migrate_status(status: &mut Table) {
+    let mut removed_links = false;
+    let mut has_format = false;
+    let mut type_group = None;
+    for (_, value) in status.iter_mut() {
+        let Some(fields) = value.as_array_mut() else {
+            continue;
+        };
+        fields.retain(|field| match field.as_str() {
+            Some("link" | "target" | "links" | "inode") => {
+                removed_links = true;
+                false
+            }
+            Some("file_watcher_count") => false,
+            _ => true,
+        });
+        has_format |= fields.iter().any(|field| field.as_str() == Some("format"));
+        if let Some(index) = fields
+            .iter()
+            .position(|field| field.as_str() == Some("type"))
+        {
+            type_group = Some((fields, index));
+        }
+    }
+    if removed_links && !has_format {
+        if let Some((fields, index)) = type_group {
+            fields.insert(index + 1, Value::from("format"));
+        }
+    }
+}
+
 impl Config {
     pub fn load(path: &Path, overrides: &[String]) -> Result<Self> {
         let text =
@@ -148,15 +179,7 @@ impl Config {
 
     pub fn parse(text: &str, overrides: &[String]) -> Result<Self> {
         let mut table = DEFAULT_CONFIG.parse::<Table>()?;
-        let mut user = text.parse::<Table>()?;
-        if let Some(Value::Table(status)) = user.get_mut("status") {
-            for (_, entries) in status.iter_mut() {
-                if let Value::Array(fields) = entries {
-                    fields.retain(|field| field.as_str() != Some("file_watcher_count"));
-                }
-            }
-        }
-        merge(&mut table, user);
+        merge(&mut table, text.parse::<Table>()?);
         for setting in overrides {
             let setting = setting.trim();
             let update = setting
@@ -170,6 +193,9 @@ impl Config {
                 ensure!(table.contains_key(name), "Unknown setting {name}");
             }
             merge(&mut table, update);
+        }
+        if let Some(Value::Table(status)) = table.get_mut("status") {
+            migrate_status(status);
         }
         let mut config: Self = table.try_into()?;
         let tui = &config.tui;

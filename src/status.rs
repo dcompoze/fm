@@ -1,6 +1,4 @@
 use std::collections::HashSet;
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -148,25 +146,7 @@ impl Application<'_> {
         let value = |field: Field| -> Option<String> {
             match field {
                 Field::Type => Some(selected?.kind().into()),
-                Field::Target => {
-                    fs::read_link(&selected.filter(|f| f.metadata_extra.is_symlink())?.path)
-                        .ok()
-                        .map(|path| path.to_string_lossy().into_owned())
-                }
-                Field::Links => Some(
-                    selected
-                        .filter(|f| f.is_hardlink())?
-                        .metadata
-                        .nlink()
-                        .to_string(),
-                ),
-                Field::Inode => Some(
-                    selected
-                        .filter(|f| f.is_hardlink())?
-                        .metadata
-                        .ino()
-                        .to_string(),
-                ),
+                Field::Format => self.formats.get(selected?),
                 Field::Marked => count(self.marked.len()),
                 Field::Copied => count(self.copied.len()),
                 Field::Cut => count(self.cut.len()),
@@ -203,7 +183,7 @@ impl Application<'_> {
                 let limit = room.saturating_sub(label.width());
                 let (label, text) = if limit >= value.width() {
                     (label, value.clone())
-                } else if matches!(key, Field::Target | Field::Branch) && limit >= 4 {
+                } else if matches!(key, Field::Branch) && limit >= 4 {
                     (label, ui::tail(value, limit))
                 } else if matches!(key, Field::Item) && room >= value.width() {
                     (String::new(), value.clone())
@@ -267,14 +247,19 @@ pub struct Status {
     right: Vec<Field>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+impl Status {
+    pub fn shows_format(&self) -> bool {
+        [&self.left, &self.center, &self.right]
+            .iter()
+            .any(|fields| fields.contains(&Field::Format))
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Field {
     Type,
-    #[serde(alias = "link")]
-    Target,
-    Links,
-    Inode,
+    Format,
     Marked,
     Copied,
     Cut,
@@ -296,9 +281,7 @@ impl Field {
     fn name(self) -> &'static str {
         match self {
             Self::Type => "type",
-            Self::Target => "target",
-            Self::Links => "links",
-            Self::Inode => "inode",
+            Self::Format => "format",
             Self::Marked => "marked",
             Self::Copied => "copied",
             Self::Cut => "cut",

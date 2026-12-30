@@ -33,6 +33,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::commands::{Command, Commands};
 use crate::config::{Info, Program};
+use crate::format::FormatCache;
 use crate::help::Help;
 use crate::status::{Level, Notice, Repository};
 use crate::{proto, ui, Config, File};
@@ -110,6 +111,7 @@ pub struct Application<'a> {
     pub commands: Commands,
     pub help: Help,
     pub status: Repository,
+    pub formats: FormatCache,
     pub notice: Option<Notice>,
     pub updater: Sender<PathBuf>,
     clipboard: ClipboardState,
@@ -139,6 +141,7 @@ impl<'a> Application<'a> {
             commands: Commands::default(),
             help: Help::default(),
             status: Repository::default(),
+            formats: FormatCache::default(),
             notice: None,
             updater: sender,
             clipboard: ClipboardState::default(),

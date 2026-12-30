@@ -32,6 +32,7 @@ mod application;
 mod commands;
 mod config;
 pub(crate) mod files;
+mod format;
 mod help;
 mod keys;
 mod status;
@@ -192,6 +193,7 @@ async fn main() -> Result<()> {
         }
     });
     app.update_status();
+    let show_format = app.configuration.status.shows_format();
     loop {
         app.reconnect_clipboard_if_due();
         let wait = app
@@ -209,6 +211,7 @@ async fn main() -> Result<()> {
                     None => break,
                 }
             }
+            Some(()) = app.formats.update(&app.files, app.list_state.selected()), if show_format => continue,
             notification = clipboard_notifications.recv() => {
                 if notification.is_none() {
                     return Err(anyhow!("clipboard notification channel closed"));

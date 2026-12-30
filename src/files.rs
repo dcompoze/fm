@@ -120,7 +120,7 @@ pub fn file_at_index<'a>(
 }
 
 impl File {
-    pub fn is_hardlink(&self) -> bool {
+    fn is_hardlink(&self) -> bool {
         self.metadata_extra.is_file() && self.metadata_extra.nlink() > 1
     }
 

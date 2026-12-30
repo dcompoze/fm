@@ -54,7 +54,7 @@ Use `fm --config ./config.toml` to load a different file. Repeat `--override` fo
 
 ## Navigation
 
-The top left shows a short filesystem label or device name from `findmnt`. Click a breadcrumb on the top right to change the tree root. The current directory is blue.
+The top left shows the device name from `findmnt`. Click a breadcrumb on the top right to change the tree root. The current directory is blue.
 
 The status bar shows the file type and format on the left. Git information appears before the item position on the right. For regular files, `fm` checks the contents first, then uses the filename extension or `unknown`. Errors and warnings replace the status bar for 5 seconds.
 

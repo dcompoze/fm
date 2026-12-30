@@ -37,24 +37,19 @@ pub fn device_name(mut command: Command) -> String {
         return "unknown".into();
     }
     let text = String::from_utf8_lossy(&result.stdout);
-    device_identifier(text.trim())
+    device_identifier(&text)
 }
 
 fn device_identifier(text: &str) -> String {
-    let (source, label) = text.split_once(' ').unwrap_or((text, ""));
-    let name = source.rsplit('/').next().unwrap_or_default();
-    let valid = |word: &str| {
-        !matches!(word, "" | "-")
-            && !word.contains(['\\', '/'])
-            && !word.chars().any(|c| c.is_control() || c.is_whitespace())
-    };
-    if valid(label) && label.width() <= 16 {
-        label.into()
-    } else if valid(name) {
-        ui::tail(name, 16)
-    } else {
-        "unknown".into()
-    }
+    text.split_whitespace()
+        .next()
+        .and_then(|source| source.rsplit('/').next())
+        .filter(|name| {
+            !matches!(*name, "" | "-")
+                && !name.contains('\\')
+                && !name.chars().any(char::is_control)
+        })
+        .map_or_else(|| "unknown".into(), |name| ui::tail(name, 16))
 }
 
 impl Repository {
@@ -365,9 +360,11 @@ mod tests {
     use super::device_identifier;
 
     #[test]
-    fn short_labels_identify_devices() {
+    fn device_names_ignore_filesystem_labels() {
         for (input, expected) in [
-            ("/dev/nvme0n1p2 Storage", "Storage"),
+            ("/dev/mapper/extra Extra", "extra"),
+            ("/dev/mapper/vg0-root", "vg0-root"),
+            ("/dev/nvme0n1p2 Storage", "nvme0n1p2"),
             (r"/dev/sdb1 My\x20Drive", "sdb1"),
             ("/dev/mapper/data", "data"),
             ("tmpfs", "tmpfs"),

@@ -144,7 +144,7 @@ up = ["l", "Up"]
 down = ["k", "Down"]
 
 [programs]
-device = ["findmnt", "--raw", "--noheadings", "--nofsroot", "--output", "SOURCE,LABEL", "--target"]
+device = ["findmnt", "--raw", "--noheadings", "--nofsroot", "--output", "SOURCE", "--target"]
 open = ["fm-open"]
 edit = ["vim"]
 edit_window = ["window-edit"]

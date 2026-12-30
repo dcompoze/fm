@@ -141,8 +141,9 @@ fn breadcrumbs_preserve_the_active_directory() -> Result<()> {
     let config = Config::parse("", &[])?;
     let path = PathBuf::from("/home/admin/Documents");
     for (width, title) in [
-        (80, " home · admin · Documents "),
-        (24, " Documents "),
+        (80, " Storage · home · admin · Documents "),
+        (40, " Storage · Documents "),
+        (25, " Storage · Documents "),
         (14, " Documents "),
         (10, " …ments "),
     ] {
@@ -158,7 +159,7 @@ fn breadcrumbs_preserve_the_active_directory() -> Result<()> {
             .map(|cell| cell.symbol())
             .collect();
         assert!(row.ends_with(&format!("{title}┐")), "{row}");
-        assert_eq!(row.starts_with("┌ Storage "), width >= 24);
+        assert_eq!(row.starts_with("┌ Documents "), width >= 35);
         assert_eq!(buffer[(0, 0)].symbol(), "┌");
         assert_eq!(buffer[(width - 1, 4)].symbol(), "┘");
         let (columns, dir) = header.targets.last().unwrap();
@@ -167,6 +168,8 @@ fn breadcrumbs_preserve_the_active_directory() -> Result<()> {
         assert_eq!(active.fg, Color::Blue);
         assert_eq!(active.bg, Color::Reset);
         if width == 80 {
+            assert_eq!(buffer[(2, 0)].fg, Color::Reset);
+            assert_eq!(buffer[(44, 0)].fg, Color::Green);
             assert_eq!(header.targets[1], (61..66, path.parent().unwrap()));
             assert_eq!(buffer[(61, 0)].symbol(), "a");
             assert_eq!(Some(buffer[(54, 0)].fg), config.tui.theme.tabs.fg);

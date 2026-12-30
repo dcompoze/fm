@@ -31,7 +31,7 @@ command_rows = 24
 "ui.tabs.active" = { fg = "blue" }
 "ui.window.title" = { fg = "foreground" }
 "ui.statusline" = { fg = "foreground", bg = "background" }
-"ui.device" = { fg = "foreground" }
+"ui.device" = { fg = "green" }
 "git.branch" = { fg = "green" }
 "git.changes" = { fg = "yellow" }
 "git.modules" = { fg = "cyan" }
